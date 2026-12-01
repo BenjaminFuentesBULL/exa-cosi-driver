@@ -1,0 +1,41 @@
+# One BucketClass per tenant = one S3DS root user.
+# The S3DS administrator creates the root user (and sets its fsuid, fspaths and
+# user_bucket_path), then its keys go into a Secret:
+#
+#   s3ds accesskeys create tenant-a --fsuid 1009:1018 --fspaths /exa/tenant-a
+#   kubectl -n s3ds create secret generic tenant-a-root \
+#     --from-literal=accessKey=AKIA... --from-literal=secretKey=...
+#
+# The driver never needs the S3DS admin password.
+apiVersion: objectstorage.k8s.io/v1alpha1
+kind: BucketClass
+metadata:
+  name: exa-tenant-a
+driverName: exa.cosi.ddn.com
+# Delete: the driver deletes the S3DS bucket when the claim goes away, but only
+# if it is empty (it never purges data). Use Retain to always keep buckets.
+deletionPolicy: Delete
+parameters:
+  # S3 API endpoint returned to workloads. Use the endpoint name configured on
+  # S3DS, without the default port (SigV4 signs the Host header).
+  s3Endpoint: "https://s3.acme.example"
+  # Management REST API (root-user sub-user management requires HTTPS on 8088).
+  mgmtEndpoint: "https://s3ds-node1.acme.example:8088"
+  # S3DS region name (arbitrary, configured at S3DS deployment).
+  region: "acme"
+  rootUserSecretName: tenant-a-root
+  rootUserSecretNamespace: s3ds
+  # Optional: CA bundle (key "ca.crt") for both endpoints.
+  # tlsCASecretName: s3ds-ca
+  # tlsCASecretNamespace: s3ds
+  # Optional: create bucket directories under this EXAScaler path
+  # (x-ddn-specified-directory). Otherwise the root user's user_bucket_path or
+  # the S3DS default path applies.
+  # bucketDirectory: /exa/tenant-a/buckets
+  # Optional: Lustre project quota per bucket (both or neither).
+  # quotaBlockHard: "100G"
+  # quotaInodeHard: "1000000"
+  # Optional: BucketOwnerEnforced (default), BucketOwnerPreferred, ObjectWriter or None.
+  # objectOwnership: BucketOwnerEnforced
+  # Optional: "Enabled" to turn on versioning.
+  # versioning: Enabled

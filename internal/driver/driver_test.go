@@ -1,0 +1,533 @@
+package driver
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"maps"
+	"strings"
+	"sync"
+	"testing"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	cosi "sigs.k8s.io/container-object-storage-interface/proto"
+
+	"github.com/DDNStorage/exa-cosi-driver/internal/config"
+	"github.com/DDNStorage/exa-cosi-driver/internal/kube"
+	"github.com/DDNStorage/exa-cosi-driver/internal/policy"
+	"github.com/DDNStorage/exa-cosi-driver/internal/s3ds/fake"
+)
+
+// fakeKube is an in-memory kube.Reader.
+type fakeKube struct {
+	mu      sync.Mutex
+	secrets map[string]map[string][]byte
+	buckets map[string]map[string]string // bucketID -> parameters
+}
+
+func (k *fakeKube) Secret(_ context.Context, ns, name string) (map[string][]byte, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	s, ok := k.secrets[ns+"/"+name]
+	if !ok {
+		return nil, fmt.Errorf("secret %s/%s: %w", ns, name, kube.ErrNotFound)
+	}
+	return s, nil
+}
+
+func (k *fakeKube) BucketParameters(_ context.Context, driverName, bucketID string) (map[string]string, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if driverName != Name {
+		return nil, fmt.Errorf("unexpected driver %s", driverName)
+	}
+	p, ok := k.buckets[bucketID]
+	if !ok {
+		return nil, fmt.Errorf("bucket %s: %w", bucketID, kube.ErrNotFound)
+	}
+	return p, nil
+}
+
+type env struct {
+	t      *testing.T
+	s3ds   *fake.Server
+	root   fake.User
+	kube   *fakeKube
+	driver *Driver
+	params map[string]string
+}
+
+func newEnv(t *testing.T) *env {
+	t.Helper()
+	srv := fake.New()
+	t.Cleanup(srv.Close)
+	root := srv.AddRootUser("tenant-a")
+	k := &fakeKube{
+		secrets: map[string]map[string][]byte{
+			"s3ds/tenant-a": {"accessKey": []byte(root.AccessKey), "secretKey": []byte(root.SecretKey)},
+		},
+		buckets: map[string]map[string]string{},
+	}
+	return &env{
+		t:      t,
+		s3ds:   srv,
+		root:   root,
+		kube:   k,
+		driver: New(k, slog.New(slog.NewTextHandler(io.Discard, nil))),
+		params: map[string]string{
+			"s3Endpoint":              srv.URL,
+			"mgmtEndpoint":            srv.URL,
+			"region":                  "acme",
+			"rootUserSecretName":      "tenant-a",
+			"rootUserSecretNamespace": "s3ds",
+		},
+	}
+}
+
+func (e *env) bucketParams(extra map[string]string) map[string]string {
+	p := maps.Clone(e.params)
+	maps.Copy(p, extra)
+	return p
+}
+
+// createBucket mimics the sidecar: create, then record the Bucket object with
+// its parameters so grant/revoke can find them.
+func (e *env) createBucket(name string, extra map[string]string) *cosi.DriverCreateBucketResponse {
+	e.t.Helper()
+	params := e.bucketParams(extra)
+	resp, err := e.driver.DriverCreateBucket(context.Background(), &cosi.DriverCreateBucketRequest{Name: name, Parameters: params})
+	if err != nil {
+		e.t.Fatalf("DriverCreateBucket(%s): %v", name, err)
+	}
+	e.kube.mu.Lock()
+	e.kube.buckets[resp.BucketId] = params
+	e.kube.mu.Unlock()
+	return resp
+}
+
+func (e *env) grant(bucket, account string, bacParams map[string]string) (*cosi.DriverGrantBucketAccessResponse, error) {
+	return e.driver.DriverGrantBucketAccess(context.Background(), &cosi.DriverGrantBucketAccessRequest{
+		BucketId: bucket, Name: account, AuthenticationType: cosi.AuthenticationType_Key, Parameters: bacParams,
+	})
+}
+
+func (e *env) revoke(bucket, accountID string) error {
+	_, err := e.driver.DriverRevokeBucketAccess(context.Background(), &cosi.DriverRevokeBucketAccessRequest{BucketId: bucket, AccountId: accountID})
+	return err
+}
+
+func (e *env) deleteBucket(bucket string, extra map[string]string) error {
+	_, err := e.driver.DriverDeleteBucket(context.Background(), &cosi.DriverDeleteBucketRequest{BucketId: bucket, DeleteContext: e.bucketParams(extra)})
+	return err
+}
+
+func (e *env) policyStatements(bucket string) []map[string]any {
+	e.t.Helper()
+	b, ok := e.s3ds.Bucket(bucket)
+	if !ok {
+		e.t.Fatalf("bucket %s missing", bucket)
+	}
+	if b.Policy == "" {
+		return nil
+	}
+	var doc struct {
+		Version   string           `json:"Version"`
+		Statement []map[string]any `json:"Statement"`
+	}
+	if err := json.Unmarshal([]byte(b.Policy), &doc); err != nil {
+		e.t.Fatalf("policy: %v", err)
+	}
+	if doc.Version != policy.Version {
+		e.t.Fatalf("policy version = %q", doc.Version)
+	}
+	return doc.Statement
+}
+
+func wantCode(t *testing.T, err error, want codes.Code) {
+	t.Helper()
+	if got := status.Code(err); got != want {
+		t.Fatalf("code = %s, want %s (err: %v)", got, want, err)
+	}
+}
+
+func TestGetInfo(t *testing.T) {
+	e := newEnv(t)
+	resp, err := e.driver.DriverGetInfo(context.Background(), &cosi.DriverGetInfoRequest{})
+	if err != nil || resp.Name != "exa.cosi.ddn.com" {
+		t.Fatalf("DriverGetInfo = %v, %v", resp, err)
+	}
+}
+
+func TestCreateBucket(t *testing.T) {
+	e := newEnv(t)
+	resp := e.createBucket("bucket-1", map[string]string{
+		"bucketDirectory": "/exa/tenant-a",
+		"quotaBlockHard":  "10G",
+		"quotaInodeHard":  "100000",
+		"versioning":      "Enabled",
+	})
+	if resp.BucketId != "bucket-1" {
+		t.Fatalf("bucket id = %q", resp.BucketId)
+	}
+	s3 := resp.BucketInfo.GetS3()
+	if s3 == nil || s3.Region != "acme" || s3.SignatureVersion != cosi.S3SignatureVersion_S3V4 {
+		t.Fatalf("bucket info = %v", resp.BucketInfo)
+	}
+	b, _ := e.s3ds.Bucket("bucket-1")
+	switch {
+	case b.OwnerUUID != e.root.UUID:
+		t.Errorf("owner = %s, want root %s", b.OwnerUUID, e.root.UUID)
+	case b.Directory != "/exa/tenant-a":
+		t.Errorf("directory = %q", b.Directory)
+	case b.Ownership != "BucketOwnerEnforced":
+		t.Errorf("ownership = %q", b.Ownership)
+	case !b.Versioning:
+		t.Errorf("versioning not enabled")
+	case b.Quota == nil || b.Quota.BlockHard != "10G" || b.Quota.InodeHard != 100000:
+		t.Errorf("quota = %+v", b.Quota)
+	}
+
+	// Retry is idempotent (BucketAlreadyOwnedByYou).
+	e.createBucket("bucket-1", nil)
+}
+
+func TestCreateBucketOwnedByAnotherUserIsRefused(t *testing.T) {
+	e := newEnv(t)
+	other := e.s3ds.AddRootUser("tenant-b")
+	e.s3ds.CreateBucketAs(other, "taken")
+	_, err := e.driver.DriverCreateBucket(context.Background(), &cosi.DriverCreateBucketRequest{Name: "taken", Parameters: e.params})
+	wantCode(t, err, codes.AlreadyExists)
+}
+
+func TestCreateBucketParameterErrors(t *testing.T) {
+	e := newEnv(t)
+	cases := map[string]map[string]string{
+		"unknown key":       {"bogus": "x"},
+		"quota half set":    {"quotaBlockHard": "10G"},
+		"bad quota":         {"quotaBlockHard": "10GB", "quotaInodeHard": "1"},
+		"relative dir":      {"bucketDirectory": "exa/a"},
+		"bad ownership":     {"objectOwnership": "Owner"},
+		"endpoint has path": {"s3Endpoint": "http://h/x"},
+	}
+	for name, extra := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, err := e.driver.DriverCreateBucket(context.Background(), &cosi.DriverCreateBucketRequest{Name: "b", Parameters: e.bucketParams(extra)})
+			wantCode(t, err, codes.InvalidArgument)
+		})
+	}
+	missing := maps.Clone(e.params)
+	delete(missing, "region")
+	_, err := e.driver.DriverCreateBucket(context.Background(), &cosi.DriverCreateBucketRequest{Name: "b", Parameters: missing})
+	wantCode(t, err, codes.InvalidArgument)
+}
+
+func TestCreateBucketMissingSecret(t *testing.T) {
+	e := newEnv(t)
+	_, err := e.driver.DriverCreateBucket(context.Background(), &cosi.DriverCreateBucketRequest{
+		Name: "b", Parameters: e.bucketParams(map[string]string{"rootUserSecretName": "nope"}),
+	})
+	wantCode(t, err, codes.FailedPrecondition)
+}
+
+func TestCreateBucketWithSubUserCredentialsIsRefused(t *testing.T) {
+	e := newEnv(t)
+	sub := e.s3ds.AddSubUser(e.root, "manual")
+	e.kube.secrets["s3ds/sub"] = map[string][]byte{"accessKey": []byte(sub.AccessKey), "secretKey": []byte(sub.SecretKey)}
+	_, err := e.driver.DriverCreateBucket(context.Background(), &cosi.DriverCreateBucketRequest{
+		Name: "b", Parameters: e.bucketParams(map[string]string{"rootUserSecretName": "sub"}),
+	})
+	// The management API rejects sub-users outright.
+	wantCode(t, err, codes.PermissionDenied)
+}
+
+func TestGrantAndRevoke(t *testing.T) {
+	e := newEnv(t)
+	e.createBucket("bucket-1", nil)
+
+	resp, err := e.grant("bucket-1", "ba-111", nil)
+	if err != nil {
+		t.Fatalf("grant: %v", err)
+	}
+	creds := resp.Credentials["s3"].GetSecrets()
+	sub, ok := e.s3ds.User(resp.AccountId)
+	switch {
+	case !ok:
+		t.Fatalf("sub-user %s not created", resp.AccountId)
+	case sub.Type != "SUB_USER" || sub.RootUUID != e.root.UUID || sub.Tag != "cosi-ba-111":
+		t.Fatalf("unexpected user %+v", sub)
+	case creds["accessKeyID"] != sub.AccessKey || creds["accessSecretKey"] != sub.SecretKey:
+		t.Fatalf("credentials do not match the sub-user")
+	case creds["endpoint"] != e.s3ds.URL || creds["region"] != "acme":
+		t.Fatalf("endpoint/region = %q/%q", creds["endpoint"], creds["region"])
+	}
+	stmts := e.policyStatements("bucket-1")
+	if len(stmts) != 1 || stmts[0]["Sid"] != policy.SidFor(sub.AccessKey) {
+		t.Fatalf("statements = %v", stmts)
+	}
+	if got := stmts[0]["Action"].([]any); len(got) != len(policy.ActionsReadWrite) {
+		t.Fatalf("actions = %v", got)
+	}
+
+	// Retry returns the same account, no duplicate user or statement.
+	again, err := e.grant("bucket-1", "ba-111", nil)
+	if err != nil || again.AccountId != resp.AccountId {
+		t.Fatalf("retry grant = %v, %v", again, err)
+	}
+	if n := len(e.s3ds.SubUsers(e.root)); n != 1 {
+		t.Fatalf("%d sub-users after retry", n)
+	}
+	if n := len(e.policyStatements("bucket-1")); n != 1 {
+		t.Fatalf("%d statements after retry", n)
+	}
+
+	if err := e.revoke("bucket-1", resp.AccountId); err != nil {
+		t.Fatalf("revoke: %v", err)
+	}
+	if _, ok := e.s3ds.User(resp.AccountId); ok {
+		t.Fatalf("sub-user still exists after revoke")
+	}
+	if b, _ := e.s3ds.Bucket("bucket-1"); b.Policy != "" {
+		t.Fatalf("policy not deleted after last revoke: %s", b.Policy)
+	}
+	// Revoke is idempotent.
+	if err := e.revoke("bucket-1", resp.AccountId); err != nil {
+		t.Fatalf("second revoke: %v", err)
+	}
+}
+
+func TestTwoGrantsShareOneBucket(t *testing.T) {
+	e := newEnv(t)
+	e.createBucket("bucket-1", nil)
+
+	var wg sync.WaitGroup
+	results := make([]*cosi.DriverGrantBucketAccessResponse, 2)
+	errs := make([]error, 2)
+	for i, acct := range []string{"ba-aaa", "ba-bbb"} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			mode := map[string]string{"accessMode": "readwrite"}
+			if i == 1 {
+				mode["accessMode"] = "readonly"
+			}
+			results[i], errs[i] = e.grant("bucket-1", acct, mode)
+		}()
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			t.Fatalf("grant: %v", err)
+		}
+	}
+	stmts := e.policyStatements("bucket-1")
+	if len(stmts) != 2 {
+		t.Fatalf("concurrent grants lost a statement: %v", stmts)
+	}
+
+	if err := e.revoke("bucket-1", results[0].AccountId); err != nil {
+		t.Fatalf("revoke: %v", err)
+	}
+	stmts = e.policyStatements("bucket-1")
+	if len(stmts) != 1 || stmts[0]["Sid"] != policy.SidFor(results[1].AccountId) {
+		t.Fatalf("wrong statement left: %v", stmts)
+	}
+	if got := stmts[0]["Action"].([]any); len(got) != len(policy.ActionsReadOnly) {
+		t.Fatalf("readonly actions = %v", got)
+	}
+}
+
+func TestGrantPreservesForeignStatements(t *testing.T) {
+	e := newEnv(t)
+	e.createBucket("bucket-1", nil)
+	// The bucket owner added its own statement outside COSI.
+	foreign := `{"Version":"2008-10-17","Statement":[{"Sid":"OfficeRead","Effect":"Allow","Principal":{"DDN":["*"]},"Action":["s3:GetObject"],"Resource":"bucket-1","Condition":{"IpAddress":{"aws:SourceIp":"10.0.0.0/8"}}}]}`
+	putPolicy(t, e, "bucket-1", foreign)
+
+	resp, err := e.grant("bucket-1", "ba-1", nil)
+	if err != nil {
+		t.Fatalf("grant: %v", err)
+	}
+	if n := len(e.policyStatements("bucket-1")); n != 2 {
+		t.Fatalf("%d statements, want 2", n)
+	}
+	if err := e.revoke("bucket-1", resp.AccountId); err != nil {
+		t.Fatalf("revoke: %v", err)
+	}
+	stmts := e.policyStatements("bucket-1")
+	if len(stmts) != 1 || stmts[0]["Sid"] != "OfficeRead" || stmts[0]["Condition"] == nil {
+		t.Fatalf("foreign statement not preserved: %v", stmts)
+	}
+}
+
+func putPolicy(t *testing.T, e *env, bucket, doc string) {
+	t.Helper()
+	be, err := e.driver.connect(context.Background(), mustConn(t, e.params))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := be.s3.PutPolicy(context.Background(), bucket, []byte(doc)); err != nil {
+		t.Fatalf("put policy: %v", err)
+	}
+}
+
+func TestGrantRetryAfterPolicyFailure(t *testing.T) {
+	e := newEnv(t)
+	e.createBucket("bucket-1", nil)
+	// One transient 503 is absorbed by the SDK retries.
+	e.s3ds.FailNext("PUT policy", 503)
+	if _, err := e.grant("bucket-1", "ba-0", nil); err != nil {
+		t.Fatalf("transient failure not retried: %v", err)
+	}
+
+	// A longer outage fails the call after the sub-user was created...
+	e.s3ds.FailTimes("PUT policy", 503, 3)
+	_, err := e.grant("bucket-1", "ba-1", nil)
+	wantCode(t, err, codes.Unavailable)
+
+	// ...and the sidecar retry reuses that sub-user.
+	if _, err := e.grant("bucket-1", "ba-1", nil); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if n := len(e.s3ds.SubUsers(e.root)); n != 2 {
+		t.Fatalf("%d sub-users after retry, want 2", n)
+	}
+	if n := len(e.policyStatements("bucket-1")); n != 2 {
+		t.Fatalf("%d statements after retry, want 2", n)
+	}
+}
+
+func TestGrantReEnablesDisabledSubUser(t *testing.T) {
+	e := newEnv(t)
+	e.createBucket("bucket-1", nil)
+	resp, err := e.grant("bucket-1", "ba-1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a revoke interrupted after disabling the user.
+	be, _ := e.driver.connect(context.Background(), mustConn(t, e.params))
+	if err := be.mgmt.SetEnabled(context.Background(), resp.AccountId, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.grant("bucket-1", "ba-1", nil); err != nil {
+		t.Fatal(err)
+	}
+	if u, _ := e.s3ds.User(resp.AccountId); !u.Enabled {
+		t.Fatalf("sub-user not re-enabled")
+	}
+}
+
+func TestGrantErrors(t *testing.T) {
+	e := newEnv(t)
+	e.createBucket("bucket-1", nil)
+
+	_, err := e.driver.DriverGrantBucketAccess(context.Background(), &cosi.DriverGrantBucketAccessRequest{
+		BucketId: "bucket-1", Name: "ba-1", AuthenticationType: cosi.AuthenticationType_IAM,
+	})
+	wantCode(t, err, codes.InvalidArgument)
+
+	_, err = e.grant("bucket-1", "ba-1", map[string]string{"s3Endpoint": "http://x"})
+	wantCode(t, err, codes.InvalidArgument)
+
+	_, err = e.grant("unknown-bucket", "ba-1", nil)
+	wantCode(t, err, codes.FailedPrecondition)
+
+	// The Bucket object exists but the S3DS bucket is gone.
+	e.kube.buckets["vanished"] = e.params
+	_, err = e.grant("vanished", "ba-1", nil)
+	wantCode(t, err, codes.FailedPrecondition)
+
+	// A tag clash with a user the driver does not own is never AlreadyExists
+	// (that code crashes the v0.2.2 sidecar on grant).
+	e.s3ds.AddSubUser(e.root, "cosi-ba-dup")
+	e.s3ds.AddSubUser(e.root, "cosi-ba-dup")
+	_, err = e.grant("bucket-1", "ba-dup", nil)
+	wantCode(t, err, codes.FailedPrecondition)
+}
+
+func TestRevokeRefusesUsersNotCreatedByDriver(t *testing.T) {
+	e := newEnv(t)
+	e.createBucket("bucket-1", nil)
+	manual := e.s3ds.AddSubUser(e.root, "backup-job")
+
+	wantCode(t, e.revoke("bucket-1", manual.AccessKey), codes.FailedPrecondition)
+	wantCode(t, e.revoke("bucket-1", e.root.AccessKey), codes.FailedPrecondition)
+	if _, ok := e.s3ds.User(manual.AccessKey); !ok {
+		t.Fatalf("manual sub-user was deleted")
+	}
+}
+
+func TestRevokeAfterBucketDeleted(t *testing.T) {
+	e := newEnv(t)
+	e.createBucket("bucket-1", nil)
+	resp, err := e.grant("bucket-1", "ba-1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.deleteBucket("bucket-1", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.revoke("bucket-1", resp.AccountId); err != nil {
+		t.Fatalf("revoke after bucket deletion: %v", err)
+	}
+	if _, ok := e.s3ds.User(resp.AccountId); ok {
+		t.Fatalf("sub-user still exists")
+	}
+}
+
+func TestDeleteBucket(t *testing.T) {
+	e := newEnv(t)
+	quota := map[string]string{"quotaBlockHard": "1G", "quotaInodeHard": "10"}
+	e.createBucket("bucket-1", quota)
+	e.s3ds.PutObject("bucket-1", "data.bin")
+
+	err := e.deleteBucket("bucket-1", quota)
+	wantCode(t, err, codes.FailedPrecondition)
+	if !strings.Contains(err.Error(), "not empty") {
+		t.Fatalf("message = %v", err)
+	}
+	if _, ok := e.s3ds.Bucket("bucket-1"); !ok {
+		t.Fatalf("non-empty bucket was deleted")
+	}
+	for _, c := range e.s3ds.Calls() {
+		if c == "DELETE policy" || c == "DELETE quota" {
+			t.Fatalf("settings were changed before the emptiness check: %s", c)
+		}
+	}
+
+	e.createBucket("bucket-2", quota)
+	if _, err := e.grant("bucket-2", "ba-1", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.deleteBucket("bucket-2", quota); err != nil {
+		t.Fatalf("delete empty bucket: %v", err)
+	}
+	if _, ok := e.s3ds.Bucket("bucket-2"); ok {
+		t.Fatalf("bucket not deleted")
+	}
+	// Already gone: OK.
+	if err := e.deleteBucket("bucket-2", quota); err != nil {
+		t.Fatalf("delete missing bucket: %v", err)
+	}
+}
+
+func TestDeleteBucketBackendErrorIsNotNotFound(t *testing.T) {
+	e := newEnv(t)
+	e.createBucket("bucket-1", nil)
+	e.s3ds.FailNext("GET list", 404)
+	err := e.deleteBucket("bucket-1", nil)
+	if status.Code(err) == codes.NotFound || err == nil {
+		t.Fatalf("a backend 404 must not look like 'bucket already deleted': %v", err)
+	}
+}
+
+func mustConn(t *testing.T, p map[string]string) *config.Connection {
+	t.Helper()
+	c, err := config.ParseConnection(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}

@@ -1,0 +1,20 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: exa-cosi
+  namespace: exa-cosi-e2e
+spec:
+  template:
+    spec:
+      containers:
+        - name: exa-cosi-driver
+          command: ["/bin-e2e/exa-cosi-driver"]
+          volumeMounts:
+            - name: bin-e2e
+              mountPath: /bin-e2e
+              readOnly: true
+      volumes:
+        - name: bin-e2e
+          persistentVolumeClaim:
+            claimName: e2e-bin
+            readOnly: true

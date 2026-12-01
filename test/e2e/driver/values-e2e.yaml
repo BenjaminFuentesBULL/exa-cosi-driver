@@ -1,0 +1,6 @@
+image:
+  repository: gcr.io/distroless/static-debian12
+  tag: nonroot
+logLevel: debug
+sidecar:
+  verbosity: 4

@@ -1,0 +1,64 @@
+# In-memory S3DS stand-in (S3 + management API on one port). Its root user is
+# seeded from the same Secret the BucketClass references.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fake-s3ds
+  namespace: exa-cosi-e2e
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: fake-s3ds}
+  template:
+    metadata:
+      labels: {app: fake-s3ds}
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: fake-s3ds
+          image: gcr.io/distroless/static-debian12:nonroot
+          command: ["/bin-e2e/fake-s3ds", "--listen=:9000"]
+          env:
+            - name: FAKE_ROOT_ACCESS_KEY
+              valueFrom: {secretKeyRef: {name: tenant-a-root, key: accessKey}}
+            - name: FAKE_ROOT_SECRET_KEY
+              valueFrom: {secretKeyRef: {name: tenant-a-root, key: secretKey}}
+          ports:
+            - containerPort: 9000
+              name: http
+          readinessProbe:
+            tcpSocket: {port: http}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: bin
+              mountPath: /bin-e2e
+              readOnly: true
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {memory: 128Mi}
+      volumes:
+        - name: bin
+          persistentVolumeClaim:
+            claimName: e2e-bin
+            readOnly: true
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: fake-s3ds
+  namespace: exa-cosi-e2e
+spec:
+  selector: {app: fake-s3ds}
+  ports:
+    - name: http
+      port: 9000
+      targetPort: http

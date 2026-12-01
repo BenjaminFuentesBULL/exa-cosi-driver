@@ -1,0 +1,73 @@
+# Prerequisite (not installed by this chart): the COSI CRDs and controller v0.2.2.
+#   kubectl apply -k 'github.com/kubernetes-sigs/container-object-storage-interface?ref=v0.2.2'
+
+# The provisioner sidecar elects a leader (Lease in the release namespace);
+# only the leader's driver serves requests. Use 2 for a warm standby.
+replicas: 1
+
+image:
+  repository: quay.io/ddn/exascaler-cosi-driver
+  # Defaults to the chart appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+# Driver log level: debug, info, warn, error.
+logLevel: info
+
+# Maximum duration of one COSI call (Go duration).
+rpcTimeout: 2m
+
+# Upstream COSI provisioner sidecar. Must match the installed COSI controller.
+sidecar:
+  image:
+    repository: registry.k8s.io/sig-storage/objectstorage-sidecar
+    tag: v0.2.2
+    pullPolicy: IfNotPresent
+  # klog verbosity.
+  verbosity: 2
+  resources:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      memory: 128Mi
+
+resources:
+  requests:
+    cpu: 10m
+    memory: 32Mi
+  limits:
+    memory: 128Mi
+
+serviceAccount:
+  create: true
+  # Defaults to the release full name.
+  name: ""
+  annotations: {}
+
+rbac:
+  create: true
+
+# Both containers share the gRPC Unix socket, so they must run as the same user.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: ["ALL"]
+
+podAnnotations: {}
+podLabels: {}
+priorityClassName: ""
+nodeSelector: {}
+tolerations: []
+affinity: {}

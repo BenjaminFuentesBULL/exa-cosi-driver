@@ -1,0 +1,34 @@
+# Workload using the BucketInfo Secret written by the COSI sidecar (readonly; run after e2e-readwrite, it reads the object written there).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: e2e-readonly
+  namespace: exa-cosi-e2e
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: bucketcheck
+          image: gcr.io/distroless/static-debian12:nonroot
+          command: ["/bin-e2e/bucketcheck", "-mode=readonly"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - {name: bin, mountPath: /bin-e2e, readOnly: true}
+            - {name: cosi, mountPath: /var/run/secrets/cosi, readOnly: true}
+      volumes:
+        - name: bin
+          persistentVolumeClaim: {claimName: e2e-bin, readOnly: true}
+        - name: cosi
+          secret: {secretName: e2e-ro-creds}

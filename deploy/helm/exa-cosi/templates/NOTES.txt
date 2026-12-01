@@ -1,0 +1,11 @@
+The EXAScaler S3DS COSI driver ({{ "exa.cosi.ddn.com" }}) is deployed in {{ .Release.Namespace }}.
+
+Next steps:
+1. Make sure the COSI CRDs and controller v0.2.2 are installed:
+     kubectl apply -k 'github.com/kubernetes-sigs/container-object-storage-interface?ref=v0.2.2'
+2. Ask the S3DS administrator for a root user per tenant and store its keys:
+     kubectl -n <ns> create secret generic <name> --from-literal=accessKey=... --from-literal=secretKey=...
+3. Create a BucketClass and a BucketAccessClass (see examples/ in the repository).
+
+Check the driver logs with:
+  kubectl -n {{ .Release.Namespace }} logs deploy/{{ include "exa-cosi.fullname" . }} -c exa-cosi-driver

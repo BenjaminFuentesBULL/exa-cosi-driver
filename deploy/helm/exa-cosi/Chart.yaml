@@ -1,0 +1,17 @@
+apiVersion: v2
+name: exa-cosi
+description: COSI driver for DDN EXAScaler S3 Data Services (S3DS).
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+kubeVersion: ">=1.27.0-0"
+keywords: [cosi, s3, object-storage, exascaler, ddn]
+home: https://github.com/DDNStorage/exa-cosi-driver
+sources:
+  - https://github.com/DDNStorage/exa-cosi-driver
+maintainers:
+  - name: Benjamin Fuentes (Bull)
+    email: benjamin.fuentes@bull.com
+annotations:
+  # Co-developed by DDN and Bull.
+  org.opencontainers.image.vendor: "DDN and Bull"

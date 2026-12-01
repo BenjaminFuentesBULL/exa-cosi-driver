@@ -1,0 +1,65 @@
+# COSI objects exercised by the e2e test.
+apiVersion: objectstorage.k8s.io/v1alpha1
+kind: BucketClass
+metadata:
+  name: exa-e2e
+driverName: exa.cosi.ddn.com
+deletionPolicy: Delete
+parameters:
+  s3Endpoint: "http://fake-s3ds.exa-cosi-e2e.svc:9000"
+  mgmtEndpoint: "http://fake-s3ds.exa-cosi-e2e.svc:9000"
+  region: "acme"
+  rootUserSecretName: tenant-a-root
+  rootUserSecretNamespace: exa-cosi-e2e
+  bucketDirectory: /exa/e2e
+  quotaBlockHard: "10G"
+  quotaInodeHard: "100000"
+---
+apiVersion: objectstorage.k8s.io/v1alpha1
+kind: BucketAccessClass
+metadata:
+  name: exa-e2e-rw
+driverName: exa.cosi.ddn.com
+authenticationType: Key
+parameters:
+  accessMode: readwrite
+---
+apiVersion: objectstorage.k8s.io/v1alpha1
+kind: BucketAccessClass
+metadata:
+  name: exa-e2e-ro
+driverName: exa.cosi.ddn.com
+authenticationType: Key
+parameters:
+  accessMode: readonly
+---
+apiVersion: objectstorage.k8s.io/v1alpha1
+kind: BucketClaim
+metadata:
+  name: e2e-bucket
+  namespace: exa-cosi-e2e
+spec:
+  bucketClassName: exa-e2e
+  protocols: ["S3"]
+---
+apiVersion: objectstorage.k8s.io/v1alpha1
+kind: BucketAccess
+metadata:
+  name: e2e-rw
+  namespace: exa-cosi-e2e
+spec:
+  bucketClaimName: e2e-bucket
+  bucketAccessClassName: exa-e2e-rw
+  protocol: S3
+  credentialsSecretName: e2e-rw-creds
+---
+apiVersion: objectstorage.k8s.io/v1alpha1
+kind: BucketAccess
+metadata:
+  name: e2e-ro
+  namespace: exa-cosi-e2e
+spec:
+  bucketClaimName: e2e-bucket
+  bucketAccessClassName: exa-e2e-ro
+  protocol: S3
+  credentialsSecretName: e2e-ro-creds

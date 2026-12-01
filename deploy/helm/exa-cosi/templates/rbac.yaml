@@ -1,0 +1,88 @@
+{{- if .Values.serviceAccount.create }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "exa-cosi.serviceAccountName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "exa-cosi.labels" . | nindent 4 }}
+  {{- with .Values.serviceAccount.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+{{- end }}
+{{- if .Values.rbac.create }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "exa-cosi.fullname" . }}
+  labels:
+    {{- include "exa-cosi.labels" . | nindent 4 }}
+rules:
+  # Sidecar: watches COSI objects and updates Buckets/BucketAccesses.
+  # Driver: reads Bucket spec.parameters to find the S3DS connection on grant/revoke.
+  - apiGroups: ["objectstorage.k8s.io"]
+    resources: ["buckets", "bucketaccesses", "bucketclaims", "bucketclasses", "bucketaccessclasses"]
+    verbs: ["get", "list", "watch", "update", "patch"]
+  - apiGroups: ["objectstorage.k8s.io"]
+    resources: ["bucketaccesses"]
+    verbs: ["delete"]
+  - apiGroups: ["objectstorage.k8s.io"]
+    resources: ["buckets/status", "bucketaccesses/status", "bucketclaims/status"]
+    verbs: ["get", "update", "patch"]
+  # Sidecar: writes the BucketAccess credential Secrets.
+  # Driver: reads the root user and TLS CA Secrets named by BucketClass parameters.
+  # Secrets are only addressed by name (no list/watch).
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "create", "update", "delete"]
+  # Sidecar: event recording.
+  - apiGroups: ["", "events.k8s.io"]
+    resources: ["events"]
+    verbs: ["create", "patch"]
+---
+# Sidecar: leader election (one active provisioner across replicas).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "exa-cosi.fullname" . }}-leader-election
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "exa-cosi.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "create", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "exa-cosi.fullname" . }}-leader-election
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "exa-cosi.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "exa-cosi.fullname" . }}-leader-election
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "exa-cosi.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "exa-cosi.fullname" . }}
+  labels:
+    {{- include "exa-cosi.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "exa-cosi.fullname" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "exa-cosi.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

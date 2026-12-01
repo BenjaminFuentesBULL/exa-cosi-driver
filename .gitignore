@@ -1,0 +1,5 @@
+S3DN_doc
+docs
+bin/
+coverage.out
+test/e2e/driver/chart.yaml

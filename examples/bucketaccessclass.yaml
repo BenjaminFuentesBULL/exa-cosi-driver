@@ -1,0 +1,24 @@
+# Connection settings come from the bucket's BucketClass; a BucketAccessClass
+# only chooses the permission set. Each BucketAccess gets its own S3DS
+# sub-user, granted through the bucket policy.
+apiVersion: objectstorage.k8s.io/v1alpha1
+kind: BucketAccessClass
+metadata:
+  name: exa-readwrite
+driverName: exa.cosi.ddn.com
+# S3DS only supports access/secret keys (no IAM roles or STS).
+authenticationType: Key
+parameters:
+  # readwrite: GetObject, ListBucket, PutObject, DeleteObject,
+  #            AbortMultipartUpload, ListMultipartUploadParts
+  accessMode: readwrite
+---
+apiVersion: objectstorage.k8s.io/v1alpha1
+kind: BucketAccessClass
+metadata:
+  name: exa-readonly
+driverName: exa.cosi.ddn.com
+authenticationType: Key
+parameters:
+  # readonly: GetObject, ListBucket
+  accessMode: readonly
