@@ -41,8 +41,14 @@ administrator keeps control of each root user's `fsuid`, `fspaths` and
 - **Grant access**: create (or reuse) the sub-user, then add its statement to the
   bucket policy. Existing statements not created by the driver are preserved.
 - **Revoke access**: remove the statement first, then disable and delete the
-  sub-user. Users not created by the driver are never touched.
-- **Delete bucket** (`deletionPolicy: Delete`): only empty buckets are deleted.
+  sub-user. Users not created by the driver are never touched. If the COSI
+  `Bucket` object is gone (finalizer removed by hand), the driver finds the root
+  user owning the sub-user among its BucketClasses, so keys never outlive their
+  access.
+- **Delete bucket** (`deletionPolicy: Delete`): only empty buckets without
+  remaining accesses are deleted: while the bucket policy still grants a
+  sub-user, delete returns `FailedPrecondition` until its BucketAccesses are
+  deleted, so keys are always revoked before their bucket goes.
   A non-empty bucket returns `FailedPrecondition` and the COSI sidecar keeps
   retrying until it is emptied or the Bucket's `deletionPolicy` is set to
   `Retain`. The driver never purges data: a bucket can map onto an EXAScaler
@@ -101,6 +107,11 @@ be able to read Secrets of other members' buckets.
 
 The provisioner sidecar elects a leader through a Lease in the release namespace, so
 only one driver process serves requests at a time; set `replicas: 2` for a warm standby.
+Each bucket change (policy, sub-users) also holds a short-lived Lease
+(`exa-cosi-lock-*`, deleted when done) in the release namespace, so calls still in
+flight during a leader hand-over cannot overwrite each other's policy statements.
+Never point two driver releases at the same root user from different clusters: the
+Leases only coordinate processes of one cluster.
 
 ## BucketClass parameters
 

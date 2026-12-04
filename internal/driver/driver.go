@@ -50,14 +50,32 @@ type Driver struct {
 	cosi.UnimplementedIdentityServer
 	cosi.UnimplementedProvisionerServer
 
-	kube  kube.Reader
-	log   *slog.Logger
-	locks *keylock.Locker
+	kube   kube.Reader
+	log    *slog.Logger
+	locks  *keylock.Locker
+	shared SharedLocker
 }
 
+// SharedLocker serializes work on one key across driver processes (see
+// internal/lease). Acquire returns a context cancelled if the lock is lost.
+type SharedLocker interface {
+	Acquire(ctx context.Context, key string) (context.Context, func(), error)
+}
+
+// Option configures a Driver.
+type Option func(*Driver)
+
+// WithSharedLocker makes bucket-policy and sub-user changes mutually
+// exclusive across driver processes, not only within this one.
+func WithSharedLocker(l SharedLocker) Option { return func(d *Driver) { d.shared = l } }
+
 // New returns a Driver.
-func New(k kube.Reader, log *slog.Logger) *Driver {
-	return &Driver{kube: k, log: log, locks: keylock.New()}
+func New(k kube.Reader, log *slog.Logger, opts ...Option) *Driver {
+	d := &Driver{kube: k, log: log, locks: keylock.New()}
+	for _, o := range opts {
+		o(d)
+	}
+	return d
 }
 
 // DriverGetInfo implements cosi.IdentityServer.
@@ -137,8 +155,22 @@ func (b *backend) rootUser(ctx context.Context) (mgmt.AccessKey, error) {
 	return self, nil
 }
 
-func (d *Driver) lockBucket(conn *config.Connection, bucket string) func() {
-	return d.locks.Lock(conn.S3Endpoint + "|" + bucket)
+// lockBucket serializes the read-modify-write cycles on one bucket (its
+// policy, its sub-users): within this process with a mutex, and across
+// processes with the shared locker if configured. The work must use the
+// returned context, cancelled if the shared lock is lost.
+func (d *Driver) lockBucket(ctx context.Context, conn *config.Connection, bucket string) (context.Context, func(), error) {
+	key := conn.S3Endpoint + "|" + bucket
+	unlock := d.locks.Lock(key)
+	if d.shared == nil {
+		return ctx, unlock, nil
+	}
+	lctx, release, err := d.shared.Acquire(ctx, key)
+	if err != nil {
+		unlock()
+		return nil, nil, err
+	}
+	return lctx, func() { release(); unlock() }, nil
 }
 
 func secretValue(data map[string][]byte, names []string) (string, error) {

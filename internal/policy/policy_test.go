@@ -111,3 +111,41 @@ func TestSidForStripsSeparators(t *testing.T) {
 		t.Fatalf("SidFor = %q", got)
 	}
 }
+
+func TestManagedListsOnlyDriverStatements(t *testing.T) {
+	in := `{"Statement":[
+		{"Sid":"Manual","Effect":"Allow","Principal":{"DDN":["uuid0"]},"Action":["s3:GetObject"],"Resource":"b"},
+		{"Sid":"cosiAKIA1","Effect":"Allow","Principal":{"DDN":["uuid1"]},"Action":["s3:GetObject"],"Resource":"b"},
+		{"Sid":"cosiAKIA2","Effect":"Allow","Principal":{"DDN":"uuid2"},"Action":["s3:GetObject"],"Resource":"b"}]}`
+	d, err := Parse([]byte(in))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := d.Managed()
+	if len(got) != 2 || got[0].Sid != "cosiAKIA1" || got[0].Principals[0] != "uuid1" ||
+		got[1].Sid != "cosiAKIA2" || len(got[1].Principals) != 1 || got[1].Principals[0] != "uuid2" {
+		t.Fatalf("Managed() = %+v", got)
+	}
+	empty, _ := Parse(nil)
+	if m := empty.Managed(); len(m) != 0 {
+		t.Fatalf("empty policy: %+v", m)
+	}
+}
+
+// S3DS returns the Action list reordered: that is not a change.
+func TestUpsertIgnoresActionOrder(t *testing.T) {
+	stored := `{"Version":"2008-10-17","Statement":[{"Sid":"cosiAKIA1","Effect":"Allow","Principal":{"DDN":["u1"]},` +
+		`"Action":["s3:PutObject","s3:GetObject","s3:DeleteObject","s3:AbortMultipartUpload","s3:ListMultipartUploadParts","s3:ListBucket"],"Resource":"b"}]}`
+	d, err := Parse([]byte(stored))
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed, err := d.Upsert(NewStatement("AKIA1", "u1", "b", ActionsReadWrite))
+	if err != nil || changed {
+		t.Fatalf("reordered actions reported as a change (changed=%v, err=%v)", changed, err)
+	}
+	changed, _ = d.Upsert(NewStatement("AKIA1", "u1", "b", ActionsReadOnly))
+	if !changed {
+		t.Fatalf("a different action set must be a change")
+	}
+}

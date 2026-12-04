@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -154,6 +155,23 @@ func (d *Document) Has(accountID string) bool {
 	return false
 }
 
+// Managed is a driver-managed statement found in a document.
+type Managed struct {
+	Sid        string
+	Principals []string // S3DS user UUIDs
+}
+
+// Managed returns the statements created by the driver.
+func (d *Document) Managed() []Managed {
+	var out []Managed
+	for _, st := range d.statements {
+		if sid := sidOf(st); strings.HasPrefix(sid, SidPrefix) {
+			out = append(out, Managed{Sid: sid, Principals: principalsOf(st)})
+		}
+	}
+	return out
+}
+
 // Marshal encodes the document, defaulting Version to the S3DS value.
 func (d *Document) Marshal() ([]byte, error) {
 	out := make(map[string]json.RawMessage, len(d.fields)+2)
@@ -184,33 +202,74 @@ func sidOf(raw json.RawMessage) string {
 }
 
 func namesPrincipal(raw json.RawMessage, uuid string) bool {
+	for _, p := range principalsOf(raw) {
+		if p == uuid {
+			return true
+		}
+	}
+	return false
+}
+
+// principalsOf returns the DDN principals of a statement ("DDN" may be a
+// list or a single string).
+func principalsOf(raw json.RawMessage) []string {
 	var s struct {
 		Principal struct {
 			DDN json.RawMessage `json:"DDN"`
 		} `json:"Principal"`
 	}
 	if json.Unmarshal(raw, &s) != nil || len(s.Principal.DDN) == 0 {
-		return false
+		return nil
 	}
 	var list []string
 	if json.Unmarshal(s.Principal.DDN, &list) == nil {
-		for _, p := range list {
-			if p == uuid {
-				return true
-			}
-		}
-		return false
+		return list
 	}
 	var single string
-	return json.Unmarshal(s.Principal.DDN, &single) == nil && single == uuid
+	if json.Unmarshal(s.Principal.DDN, &single) == nil && single != "" {
+		return []string{single}
+	}
+	return nil
 }
 
+// jsonEqual compares two statements semantically: S3DS returns a policy with
+// its Action list reordered, and lists of strings in a policy (Action,
+// Resource, principals) are sets.
 func jsonEqual(a, b []byte) bool {
 	var x, y any
 	if json.Unmarshal(a, &x) != nil || json.Unmarshal(b, &y) != nil {
 		return false
 	}
-	xa, _ := json.Marshal(x)
-	ya, _ := json.Marshal(y)
+	xa, _ := json.Marshal(canonical(x))
+	ya, _ := json.Marshal(canonical(y))
 	return bytes.Equal(xa, ya)
+}
+
+// canonical sorts every list made only of strings (maps are already
+// marshalled with sorted keys).
+func canonical(v any) any {
+	switch t := v.(type) {
+	case map[string]any:
+		for k, e := range t {
+			t[k] = canonical(e)
+		}
+		return t
+	case []any:
+		strs := make([]string, 0, len(t))
+		for i, e := range t {
+			t[i] = canonical(e)
+			if s, ok := e.(string); ok {
+				strs = append(strs, s)
+			}
+		}
+		if len(strs) == len(t) {
+			slices.Sort(strs)
+			for i, s := range strs {
+				t[i] = s
+			}
+		}
+		return t
+	default:
+		return v
+	}
 }

@@ -18,6 +18,9 @@ import (
 // BucketGVR is the cluster-scoped COSI v1alpha1 Bucket resource.
 var BucketGVR = schema.GroupVersionResource{Group: "objectstorage.k8s.io", Version: "v1alpha1", Resource: "buckets"}
 
+// BucketClassGVR is the cluster-scoped COSI v1alpha1 BucketClass resource.
+var BucketClassGVR = schema.GroupVersionResource{Group: "objectstorage.k8s.io", Version: "v1alpha1", Resource: "bucketclasses"}
+
 // ErrNotFound is returned when a Secret or Bucket does not exist.
 var ErrNotFound = errors.New("not found")
 
@@ -28,6 +31,9 @@ type Reader interface {
 	// BucketParameters returns spec.parameters of the COSI Bucket handled by
 	// driverName whose status.bucketID is bucketID.
 	BucketParameters(ctx context.Context, driverName, bucketID string) (map[string]string, error)
+	// ClassParameters returns the parameters of every BucketClass handled by
+	// driverName.
+	ClassParameters(ctx context.Context, driverName string) ([]map[string]string, error)
 }
 
 // Client implements Reader with client-go.
@@ -78,6 +84,27 @@ func (c *Client) BucketParameters(ctx context.Context, driverName, bucketID stri
 		}
 	}
 	return nil, fmt.Errorf("COSI Bucket with bucketID %q for driver %s: %w", bucketID, driverName, ErrNotFound)
+}
+
+// ClassParameters implements Reader.
+func (c *Client) ClassParameters(ctx context.Context, driverName string) ([]map[string]string, error) {
+	list, err := c.dynamic.Resource(BucketClassGVR).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("list BucketClasses: %w", err)
+	}
+	var out []map[string]string
+	for i := range list.Items {
+		obj := list.Items[i].Object
+		if driver, _, _ := unstructured.NestedString(obj, "driverName"); driver != driverName {
+			continue
+		}
+		params, _, _ := unstructured.NestedStringMap(obj, "parameters")
+		if params == nil {
+			params = map[string]string{}
+		}
+		out = append(out, params)
+	}
+	return out, nil
 }
 
 func matchBucket(obj *unstructured.Unstructured, driverName, bucketID string) (map[string]string, bool) {

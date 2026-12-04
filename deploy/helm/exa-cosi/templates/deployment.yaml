@@ -45,6 +45,17 @@ spec:
             - --endpoint=unix:///var/lib/cosi/cosi.sock
             - --log-level={{ .Values.logLevel }}
             - --rpc-timeout={{ .Values.rpcTimeout }}
+          env:
+            # Leases in the release namespace serialize bucket changes across
+            # driver processes (leader hand-over, extra replicas).
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
           volumeMounts:
             - name: socket
               mountPath: /var/lib/cosi

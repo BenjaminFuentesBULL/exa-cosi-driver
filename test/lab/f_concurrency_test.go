@@ -9,6 +9,7 @@ import (
 
 	"github.com/DDNStorage/exa-cosi-driver/internal/config"
 	"github.com/DDNStorage/exa-cosi-driver/internal/driver"
+	"github.com/DDNStorage/exa-cosi-driver/internal/lease"
 	"github.com/DDNStorage/exa-cosi-driver/internal/policy"
 )
 
@@ -86,28 +87,95 @@ func TestF01_ParallelGrantsAndRevokes(t *testing.T) {
 // F02: two driver processes at once (leader hand-over overlap, or two
 // releases sharing a root user). Each driver locks buckets in memory only.
 func TestF02_TwoDriverInstances(t *testing.T) {
-	check(t, "F02", "Concurrency", "Two driver instances granting on the same bucket at the same time")
-	d1, d2 := newDriver(), newDriver()
-	name, _ := mustBucket(t, d1, env.A, "f02", nil)
-	n := env.ManyGrants
+	check(t, "F02", "Concurrency", "Two driver instances granting and revoking on the same bucket at the same time")
+
+	t.Run("shared Lease lock (production setup)", func(t *testing.T) {
+		store := lease.NewMemoryStore()
+		d1 := newDriver(driver.WithSharedLocker(lease.New(store, "lab-1", logger)))
+		d2 := newDriver(driver.WithSharedLocker(lease.New(store, "lab-2", logger)))
+		lost, stale, failed, n := twoInstances(t, d1, d2, "f02a")
+		note(t, "with the shared lock: %d grants across 2 instances, %d errors, %d statements lost, %d revoked statements back", n, failed, lost, stale)
+		if stale > 0 {
+			t.Errorf("%d revoked statements were written back by the other instance although both share the Lease lock", stale)
+		}
+		if lost > 0 {
+			t.Errorf("%d of %d successful grants lost their policy statement although both instances share the Lease lock", lost, n-failed)
+		}
+		if failed > 0 {
+			t.Errorf("%d grants failed", failed)
+		}
+		if store.Len() != 0 {
+			t.Errorf("%d lock Lease(s) left after the operations", store.Len())
+		}
+	})
+
+	t.Run("no shared lock (write verification only)", func(t *testing.T) {
+		lost, stale, failed, n := twoInstances(t, newDriver(), newDriver(), "f02b")
+		note(t, "without the shared lock: %d grants across 2 instances, %d errors (Aborted is retried by the sidecar), %d statements lost, %d revoked statements back", n, failed, lost, stale)
+		if lost > 0 || stale > 0 {
+			note(t, "write verification alone does not prevent lost or resurrected statements: the shared Lease lock is required when two driver processes may run")
+		}
+	})
+}
+
+// twoInstances grants env.ManyGrants accesses in parallel through d1 and d2,
+// then revokes half of them while granting more. It counts the statements of
+// live accesses lost on the way, and the statements of revoked accesses
+// written back by the other instance (stale: their sub-user is gone). A
+// revoked sub-user that still exists is a security failure in any mode.
+func twoInstances(t *testing.T, d1, d2 *driver.Driver, label string) (lost, stale, failed, n int) {
+	ctx := ctxT(t)
+	name, _ := mustBucket(t, d1, env.A, label, nil)
+	n = env.ManyGrants
 	accs, errs := grantMany(t, []*driver.Driver{d1, d2}, name, n)
-	failed := 0
 	for _, err := range errs {
 		if err != nil {
 			failed++
 		}
 	}
-	sids := statementSids(t, env.A.Root, name)
-	lost := 0
+	revoked := make([]bool, len(accs))
+	var wg sync.WaitGroup
+	var more []access
+	var moreErrs []error
+	wg.Go(func() { more, moreErrs = grantMany(t, []*driver.Driver{d2, d1}, name, n/2) })
 	for i, a := range accs {
-		if errs[i] == nil && !slices.Contains(sids, policy.SidFor(a.AK)) {
+		if errs[i] == nil && i%2 == 0 {
+			d := d1
+			if i%4 == 0 {
+				d = d2
+			}
+			wg.Go(func() { revoked[i] = revoke(ctx, d, name, a.AK) == nil })
+		}
+	}
+	wg.Wait()
+	sids := statementSids(t, env.A.Root, name)
+	users := subUsers(t, env.A.Root)
+	for i, a := range accs {
+		if a.AK == "" {
+			continue
+		}
+		has := slices.Contains(sids, policy.SidFor(a.AK))
+		if revoked[i] {
+			if _, ok := users[a.AK]; ok {
+				t.Errorf("SECURITY: revoked sub-user %s still exists", a.AK)
+			}
+			if has {
+				stale++
+			}
+		}
+		if errs[i] == nil && !revoked[i] && !has {
 			lost++
 		}
 	}
-	note(t, "%d grants across 2 instances: %d errors, %d statements present", n, failed, len(sids))
-	if lost > 0 {
-		finding(t, "%d of %d successful grants lost their policy statement: the bucket policy is read-modify-write without a cross-process lock, so two active driver instances overwrite each other. Keep exactly one leader (the chart's Lease) and never point two driver releases at the same root user", lost, n-failed)
+	for i, a := range more {
+		switch {
+		case moreErrs[i] != nil:
+			failed++
+		case !slices.Contains(sids, policy.SidFor(a.AK)):
+			lost++
+		}
 	}
+	return lost, stale, failed, n + len(more)
 }
 
 // F03: how many grants one bucket policy can hold.

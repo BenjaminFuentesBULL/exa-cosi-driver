@@ -42,7 +42,8 @@ Steps and checks:
    bypasses it.
 5. Workload jobs read `BucketInfo`: read-write puts/lists/gets; read-only lists/gets
    and gets `AccessDenied` on put.
-6. Revoke both accesses: sub-users and bucket policy removed.
+6. Revoke both accesses: sub-users and bucket policy removed; the driver runs with
+   the shared Lease lock and leaves no `exa-cosi-lock-*` Lease behind.
 7. Delete the claim while the bucket holds an object: the driver refuses
    (`FailedPrecondition`, `FailedDeleteBucket` event) and the bucket stays.
 8. Empty the bucket through the fake: the sidecar retries and the bucket is deleted.

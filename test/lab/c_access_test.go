@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -73,8 +74,38 @@ func TestC02_ReadWriteMultipart(t *testing.T) {
 		}
 		parts = append(parts, types.CompletedPart{ETag: out.ETag, PartNumber: aws.Int32(i)})
 	}
+	// Resuming an upload starts with ListMultipartUploads, then ListParts.
+	sub := subUsers(t, env.A.Root)[rw.AK]
+	rootUUID := self(t, env.A.Root).UUID
+	if lu, err := s3c(env.A.Root).ListMultipartUploads(ctx, &s3.ListMultipartUploadsInput{Bucket: aws.String(name)}); err != nil {
+		note(t, "the bucket owner cannot list uploads in progress: %s", errCode(err))
+	} else {
+		for _, u := range lu.Uploads {
+			if aws.ToString(u.UploadId) != aws.ToString(up.UploadId) || u.Initiator == nil {
+				continue
+			}
+			switch id := aws.ToString(u.Initiator.ID); id {
+			case sub.UUID:
+				note(t, "an upload started by a sub-user lists the sub-user as Initiator")
+			case rootUUID:
+				finding(t, "an upload started by a sub-user lists the root user as Initiator, not the sub-user: S3DS does not seem to track the sub-user as initiator, which may explain why ListParts is refused to it (\"Abort and list-parts are exempt\" relies on the initiator)")
+			default:
+				note(t, "upload Initiator is %q (sub-user %s, root %s)", id, sub.UUID, rootUUID)
+			}
+		}
+	}
+	if _, err := cli.ListMultipartUploads(ctx, &s3.ListMultipartUploadsInput{Bucket: aws.String(name)}); err != nil {
+		finding(t, "a read-write sub-user cannot list the uploads in progress of its bucket (%s): ListMultipartUploads ignores the bucket policy, and no grantable action covers it, so clients (boto3, rclone, SDKs) cannot find an upload to resume", errCode(err))
+	} else {
+		note(t, "a read-write sub-user can list the uploads in progress")
+	}
 	lp, err := cli.ListParts(ctx, &s3.ListPartsInput{Bucket: aws.String(name), Key: aws.String("model.bin"), UploadId: up.UploadId})
-	if err != nil || len(lp.Parts) != 2 {
+	switch {
+	case errCode(err) == "AccessDenied":
+		// The S3DS API reference says s3:ListMultipartUploadParts (granted)
+		// controls ListParts. Clients only need it to resume an upload.
+		finding(t, "ListParts is refused to a read-write sub-user although its statement grants s3:ListMultipartUploadParts (S3DS documents that action as controlling ListParts): resuming an interrupted multipart upload fails; uploads themselves work")
+	case err != nil || len(lp.Parts) != 2:
 		t.Errorf("list parts: %v %v", lp, err)
 	}
 	_, err = cli.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
@@ -89,6 +120,36 @@ func TestC02_ReadWriteMultipart(t *testing.T) {
 	}
 	_, err = cli.AbortMultipartUpload(ctx, &s3.AbortMultipartUploadInput{Bucket: aws.String(name), Key: aws.String("aborted.bin"), UploadId: up2.UploadId})
 	mustOK(t, "abort upload", err)
+}
+
+// C13: the bucket-policy dialect the driver relies on.
+func TestC13_PolicyDialect(t *testing.T) {
+	check(t, "C13", "Access", "Bucket-policy dialect: resource and actions accepted by S3DS")
+	realOnly(t, "S3DS policy validation")
+	ctx := ctxT(t)
+	name, _ := mustBucket(t, newDriver(), env.A, "c13", nil)
+	u := rawSubUser(t, env.A.Root, "lab-dialect-"+randHex(3))
+	try := func(label, resource, action string) error {
+		doc := fmt.Sprintf(`{"Version":"%s","Statement":[{"Sid":"lab","Effect":"Allow","Principal":{"DDN":["%s"]},"Action":["%s"],"Resource":"%s"}]}`,
+			policy.Version, u.UUID, action, resource)
+		_, err := s3c(env.A.Root).PutBucketPolicy(ctx, &s3.PutBucketPolicyInput{Bucket: aws.String(name), Policy: aws.String(doc)})
+		if err != nil {
+			note(t, "%s refused: %s", label, errCode(err))
+		} else {
+			note(t, "%s accepted", label)
+		}
+		return err
+	}
+	if err := try("bucket name as Resource (driver format)", name, "s3:GetObject"); err != nil {
+		t.Errorf("S3DS refuses the Resource format the driver writes: %v", err)
+	}
+	try("Resource arn:aws:s3:::bucket/*", "arn:aws:s3:::"+name+"/*", "s3:GetObject")
+	for _, a := range append(append([]string{}, policy.ActionsReadWrite...), "s3:ListBucketMultipartUploads") {
+		err := try("action "+a, name, a)
+		if err != nil && slices.Contains(policy.ActionsReadWrite, a) {
+			t.Errorf("S3DS refuses action %s that the driver grants: %v", a, err)
+		}
+	}
 }
 
 // C03: a read-only grant reads but never changes anything.

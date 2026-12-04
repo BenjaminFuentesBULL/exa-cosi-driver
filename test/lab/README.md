@@ -75,7 +75,7 @@ driver contract.
 | B08 | Bucket | S3DS refuses a `bucketDirectory` outside the root user's `fspaths`. `LAB_FOREIGN_DIRECTORY` |
 | B09 | Lustre | Objects land under `bucketDirectory`, owned by the tenant's `fsuid`, also when a sub-user writes; not world-writable. |
 | C01 | Access | Read-write key: put, get, head, list, delete; never the root keys; tag `cosi-<account>`. |
-| C02 | Access | Read-write key: multipart upload, list parts, complete, abort. |
+| C02 | Access | Read-write key: multipart upload, list parts, complete, abort; records who S3DS lists as initiator and whether the key can list uploads in progress (resume). |
 | C03 | Access | Read-only key: get, head (SDK startup check), list; put, overwrite, delete, multi-delete refused. |
 | C04 | Access | Read-only key cannot start, list or abort multipart uploads. |
 | C05 | Access | A sub-user cannot create or delete buckets, nor read or change policy, ACL, versioning, ownership. |
@@ -86,6 +86,7 @@ driver contract.
 | C10 | Access | Sub-user keys cannot list, create, disable, delete, regenerate users or set quotas on the management API; no unauthenticated listing. |
 | C11 | Access | Two read-write keys and a read-only key share objects with `BucketOwnerEnforced` (R1); records `ObjectWriter` behaviour. |
 | C12 | Access | Presigned URLs work, expire, and stop working once the key is revoked. |
+| C13 | Access | The bucket-policy dialect: the Resource format and every action the driver writes are accepted; records which other forms S3DS refuses. |
 | I01 | Isolation | Tenant B's root cannot read, write, list, take over the policy of, or delete tenant A's bucket. |
 | I02 | Isolation | Keys granted to tenant B cannot reach tenant A's bucket. |
 | I03 | Isolation | Tenant B's root cannot disable, delete, read, regenerate tenant A's sub-users nor set a quota on A's bucket. |
@@ -98,21 +99,12 @@ driver contract.
 | D05 | Revoke | Hand-written policy statements survive grants and revokes. |
 | D06 | Revoke | A grant retry re-enables a sub-user left disabled by a crash. |
 | D07 | Revoke | A revoke interrupted half-way completes on retry. |
-| D08 | Revoke | Keys do not outlive their bucket when the bucket is deleted before its accesses. |
+| D08 | Revoke | Keys do not outlive their bucket: delete waits until accesses are revoked; revoke works without the COSI Bucket object, also after an out-of-band bucket deletion. |
 | D09 | Revoke | Grant on a missing bucket fails without creating a sub-user. |
 | E01 | Tags | The sidecar's tag format `cosi-ba-<uuid>` is accepted and stored verbatim (R4). |
 | E02 | Tags | Duplicate tags under one root user are refused, by S3DS or by the driver (R3). |
 | F01 | Concurrency | Parallel grants then parallel revokes on one bucket keep the policy consistent. |
-| F02 | Concurrency | Two driver instances granting at once (leader hand-over overlap). |
+| F02 | Concurrency | Two driver instances granting and revoking at once (leader hand-over overlap) lose no statement with the shared Lease lock; records what write verification alone achieves. |
 | F03 | Concurrency | How many accesses one bucket policy holds. `LAB_SLOW=1` |
 | Z01 | Hygiene | No secret key appears in driver logs or errors. |
 | Z02 | Hygiene | Cleanup of leftovers of interrupted runs. `LAB_CLEANUP=1` |
-
-## Known findings (from the self-test, independent of S3DS)
-
-- **D08 orphan credentials**: if the bucket and its COSI Bucket object are
-  deleted before the BucketAccess, revoke cannot find the connection settings
-  and the sub-user stays enabled.
-- **F02 two active instances**: the bucket policy is read-modify-write with an
-  in-memory lock only; two driver instances at once lose statements. Run a single
-  leader and never point two driver releases at the same root user.

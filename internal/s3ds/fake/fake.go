@@ -157,6 +157,14 @@ func (s *Server) CreateBucketAs(u User, name string) {
 	s.buckets[name] = &Bucket{Name: name, OwnerUUID: u.UUID}
 }
 
+// RemoveBucket deletes a bucket and everything in it, as an administrator
+// acting outside the driver would.
+func (s *Server) RemoveBucket(name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.buckets, name)
+}
+
 // User returns a copy of the user with the given accesskey.
 func (s *Server) User(accessKey string) (User, bool) {
 	s.mu.Lock()
@@ -251,7 +259,11 @@ func (s *Server) record(w http.ResponseWriter, call string) bool {
 		} else {
 			s.fail[call] = f
 		}
-		s3Error(w, f.status, "InternalError", "injected failure")
+		code := "InternalError"
+		if f.status == http.StatusBadRequest {
+			code = "InvalidArgument"
+		}
+		s3Error(w, f.status, code, "injected failure")
 		return false
 	}
 	return true
@@ -559,7 +571,7 @@ func (s *Server) serveS3(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = io.WriteString(w, b.Policy)
+			_, _ = io.WriteString(w, reorderActions(b.Policy))
 		case http.MethodPut:
 			body, _ := io.ReadAll(r.Body)
 			if msg := validatePolicy(name, body); msg != "" {
@@ -774,4 +786,26 @@ func randHex(n int) string {
 	b := make([]byte, n)
 	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)
+}
+
+// reorderActions returns the policy with each statement's Action list
+// reversed, as S3DS returns actions in its own order (observed on 6.x).
+func reorderActions(doc string) string {
+	var p map[string]any
+	if json.Unmarshal([]byte(doc), &p) != nil {
+		return doc
+	}
+	stmts, _ := p["Statement"].([]any)
+	for _, st := range stmts {
+		if m, ok := st.(map[string]any); ok {
+			if acts, ok := m["Action"].([]any); ok {
+				slices.Reverse(acts)
+			}
+		}
+	}
+	out, err := json.Marshal(p)
+	if err != nil {
+		return doc
+	}
+	return string(out)
 }

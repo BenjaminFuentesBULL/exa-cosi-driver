@@ -29,7 +29,7 @@ func bucket(name, driver, bucketID string, params map[string]any) *unstructured.
 
 func newClient(objs ...runtime.Object) *Client {
 	dyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
-		map[schema.GroupVersionResource]string{BucketGVR: "BucketList"}, objs...)
+		map[schema.GroupVersionResource]string{BucketGVR: "BucketList", BucketClassGVR: "BucketClassList"}, objs...)
 	core := corefake.NewClientset(&corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "s3ds", Name: "root"},
 		Data:       map[string][]byte{"accessKey": []byte("AK")},
@@ -69,5 +69,40 @@ func TestSecret(t *testing.T) {
 	}
 	if _, err := c.Secret(context.Background(), "s3ds", "nope"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("missing secret: err = %v", err)
+	}
+}
+
+func bucketClass(name, driver string, params map[string]any) *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "objectstorage.k8s.io/v1alpha1",
+		"kind":       "BucketClass",
+		"metadata":   map[string]any{"name": name},
+		"driverName": driver,
+		"parameters": params,
+	}}
+}
+
+func TestClassParameters(t *testing.T) {
+	c := newClient(
+		bucketClass("tenant-a-shared", "exa.cosi.ddn.com", map[string]any{"region": "acme"}),
+		bucketClass("other", "other.driver", map[string]any{"region": "x"}),
+		bucketClass("tenant-a-personal", "exa.cosi.ddn.com", nil),
+	)
+	got, err := c.ClassParameters(context.Background(), "exa.cosi.ddn.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("got %d classes, want 2: %v", len(got), got)
+	}
+	regions := map[string]bool{}
+	for _, p := range got {
+		if p == nil {
+			t.Fatalf("nil parameters")
+		}
+		regions[p["region"]] = true
+	}
+	if !regions["acme"] || regions["x"] {
+		t.Fatalf("classes = %v", got)
 	}
 }

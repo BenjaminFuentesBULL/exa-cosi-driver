@@ -3,7 +3,9 @@ package driver
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
+	"time"
 
 	cosi "sigs.k8s.io/container-object-storage-interface/proto"
 
@@ -56,7 +58,7 @@ func (d *Driver) DriverGrantBucketAccess(ctx context.Context, req *cosi.DriverGr
 	}
 	conn, err := d.bucketConnection(ctx, bucket)
 	if err != nil {
-		return nil, toStatus("GrantBucketAccess", err)
+		return nil, toStatus("GrantBucketAccess", noConnection(err))
 	}
 
 	user, err := d.grant(ctx, conn, bucket, account, bac.AccessMode)
@@ -83,7 +85,11 @@ func (d *Driver) grant(ctx context.Context, conn *config.Connection, bucket, acc
 	if err != nil {
 		return mgmt.AccessKey{}, err
 	}
-	defer d.lockBucket(conn, bucket)()
+	ctx, unlock, err := d.lockBucket(ctx, conn, bucket)
+	if err != nil {
+		return mgmt.AccessKey{}, err
+	}
+	defer unlock()
 
 	root, err := be.rootUser(ctx)
 	if err != nil {
@@ -105,28 +111,59 @@ func (d *Driver) grant(ctx context.Context, conn *config.Connection, bucket, acc
 	if mode == config.AccessReadOnly {
 		actions = policy.ActionsReadOnly
 	}
-	raw, err := be.s3.GetPolicy(ctx, bucket)
+	stmt := policy.NewStatement(user.AccessKey, user.UUID, bucket, actions)
+	err = editPolicy(ctx, be, bucket, func(doc *policy.Document) (bool, error) { return doc.Upsert(stmt) })
 	if err != nil {
 		return mgmt.AccessKey{}, err
-	}
-	doc, err := policy.Parse(raw)
-	if err != nil {
-		return mgmt.AccessKey{}, failedPrecondition("bucket %q: existing policy is not valid JSON: %v", bucket, err)
-	}
-	changed, err := doc.Upsert(policy.NewStatement(user.AccessKey, user.UUID, bucket, actions))
-	if err != nil {
-		return mgmt.AccessKey{}, err
-	}
-	if changed {
-		out, err := doc.Marshal()
-		if err != nil {
-			return mgmt.AccessKey{}, err
-		}
-		if err := be.s3.PutPolicy(ctx, bucket, out); err != nil {
-			return mgmt.AccessKey{}, err
-		}
 	}
 	return user, nil
+}
+
+// policyWriteAttempts bounds editPolicy's write-then-verify cycles.
+const policyWriteAttempts = 4
+
+// editPolicy applies edit to the bucket policy and writes it back, then reads
+// it again until edit reports nothing left to change: the re-read verifies
+// that the write was not lost to a concurrent writer (an administrator, or
+// another driver process without the shared lock). It fails after
+// policyWriteAttempts writes; the sidecar retries.
+func editPolicy(ctx context.Context, be *backend, bucket string, edit func(*policy.Document) (bool, error)) error {
+	for attempt := range policyWriteAttempts + 1 {
+		raw, err := be.s3.GetPolicy(ctx, bucket)
+		if err != nil {
+			return err
+		}
+		doc, err := policy.Parse(raw)
+		if err != nil {
+			return failedPrecondition("bucket %q: existing policy is not valid JSON: %v", bucket, err)
+		}
+		changed, err := edit(doc)
+		if err != nil || !changed {
+			return err
+		}
+		if attempt == policyWriteAttempts {
+			break
+		}
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Duration(attempt) * 200 * time.Millisecond):
+			}
+		}
+		if doc.Empty() {
+			err = be.s3.DeletePolicy(ctx, bucket)
+		} else {
+			var out []byte
+			if out, err = doc.Marshal(); err == nil {
+				err = be.s3.PutPolicy(ctx, bucket, out)
+			}
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return aborted("bucket %q: the policy kept changing under the driver (%d writes overwritten): another writer is editing it", bucket, policyWriteAttempts)
 }
 
 // ensureSubUser returns the enabled sub-user tagged tag, creating it if
@@ -192,6 +229,20 @@ func (d *Driver) DriverRevokeBucketAccess(ctx context.Context, req *cosi.DriverR
 		return nil, invalidArgument("account_id is required")
 	}
 	conn, err := d.bucketConnection(ctx, bucket)
+	if errors.Is(err, kube.ErrNotFound) {
+		// The COSI Bucket object is gone (bucket deleted out of band, or a
+		// finalizer removed by hand): find the root user owning the sub-user
+		// among this driver's BucketClasses, so its keys do not outlive the
+		// access.
+		conn, err = d.connectionOwning(ctx, account)
+		if err == nil && conn == nil {
+			log.Warn("COSI Bucket object not found and no BucketClass of this driver has this sub-user: nothing to revoke")
+			return &cosi.DriverRevokeBucketAccessResponse{}, nil
+		}
+		if err == nil {
+			log.Info("COSI Bucket object not found: revoking through the BucketClass whose root user owns the sub-user")
+		}
+	}
 	if err != nil {
 		return nil, toStatus("RevokeBucketAccess", err)
 	}
@@ -208,7 +259,11 @@ func (d *Driver) revoke(ctx context.Context, conn *config.Connection, bucket, ac
 	if err != nil {
 		return err
 	}
-	defer d.lockBucket(conn, bucket)()
+	ctx, unlock, err := d.lockBucket(ctx, conn, bucket)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
 	root, err := be.rootUser(ctx)
 	if err != nil {
@@ -252,41 +307,78 @@ func (d *Driver) revoke(ctx context.Context, conn *config.Connection, bucket, ac
 }
 
 func removeStatement(ctx context.Context, be *backend, bucket, accessKey, uuid string) error {
-	raw, err := be.s3.GetPolicy(ctx, bucket)
-	if err != nil {
-		if s3api.IsNoSuchBucket(err) {
-			return nil
-		}
-		return err
-	}
-	doc, err := policy.Parse(raw)
-	if err != nil {
-		return failedPrecondition("bucket %q: existing policy is not valid JSON: %v", bucket, err)
-	}
-	if !doc.Remove(accessKey, uuid) {
+	err := editPolicy(ctx, be, bucket, func(doc *policy.Document) (bool, error) { return doc.Remove(accessKey, uuid), nil })
+	if s3api.IsNoSuchBucket(err) {
 		return nil
 	}
-	if doc.Empty() {
-		return be.s3.DeletePolicy(ctx, bucket)
-	}
-	out, err := doc.Marshal()
-	if err != nil {
-		return err
-	}
-	return be.s3.PutPolicy(ctx, bucket, out)
+	return err
 }
 
 // bucketConnection reads the connection settings from the COSI Bucket object.
 // The v0.2.2 sidecar sends no parameters on revoke, and grant must act as the
 // root user owning the bucket, so both use the BucketClass copy stored in
-// Bucket.spec.parameters.
+// Bucket.spec.parameters. A missing Bucket object matches kube.ErrNotFound.
 func (d *Driver) bucketConnection(ctx context.Context, bucketID string) (*config.Connection, error) {
 	params, err := d.kube.BucketParameters(ctx, Name, bucketID)
 	if err != nil {
-		if errors.Is(err, kube.ErrNotFound) {
-			return nil, failedPrecondition("cannot find the connection settings: %v", err)
-		}
 		return nil, err
 	}
 	return config.ParseConnection(params)
+}
+
+// noConnection turns a missing COSI Bucket object into a FailedPrecondition.
+func noConnection(err error) error {
+	if errors.Is(err, kube.ErrNotFound) {
+		return failedPrecondition("cannot find the connection settings: %v", err)
+	}
+	return err
+}
+
+// connectionOwning returns the connection of the first BucketClass of this
+// driver whose root user has accessKey as a sub-user, or nil if none has it.
+// Each root user is asked once. An unreachable or misconfigured class is an
+// error (the sidecar retries) rather than a silent "not found".
+func (d *Driver) connectionOwning(ctx context.Context, accessKey string) (*config.Connection, error) {
+	classes, err := d.kube.ClassParameters(ctx, Name)
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	var errs []error
+	for _, params := range classes {
+		conn, err := config.ParseConnection(params)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		id := conn.MgmtEndpoint + "|" + conn.RootUserSecretNamespace + "/" + conn.RootUserSecretName
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		be, err := d.connect(ctx, conn)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		root, err := be.rootUser(ctx)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		keys, err := be.mgmt.List(ctx)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		for _, k := range keys {
+			if k.AccessKey == accessKey && k.IsSubUserOf(root.UUID) {
+				return conn, nil
+			}
+		}
+	}
+	if len(errs) > 0 {
+		return nil, fmt.Errorf("COSI Bucket object not found, and %d BucketClass(es) of this driver could not be searched for the sub-user: %w", len(errs), errors.Join(errs...))
+	}
+	return nil, nil
 }

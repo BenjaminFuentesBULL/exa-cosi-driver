@@ -73,6 +73,11 @@ func (k *kubeStub) BucketParameters(_ context.Context, _, bucketID string) (map[
 	return nil, fmt.Errorf("COSI Bucket %q: %w", bucketID, kube.ErrNotFound)
 }
 
+// ClassParameters plays the BucketClasses of the driver: one per tenant.
+func (k *kubeStub) ClassParameters(context.Context, string) ([]map[string]string, error) {
+	return []map[string]string{classParams(env.A, nil), classParams(env.B, nil)}, nil
+}
+
 func (k *kubeStub) setSecret(name string, data map[string][]byte) {
 	k.mu.Lock()
 	k.secrets[ns+"/"+name] = data
@@ -110,9 +115,9 @@ var (
 
 // newDriver returns a driver instance wired to the stub. Each instance has its
 // own per-bucket locks, like a separate driver process.
-func newDriver() *driver.Driver {
+func newDriver(opts ...driver.Option) *driver.Driver {
 	stubOnce.Do(stubInit)
-	return driver.New(stub, logger)
+	return driver.New(stub, logger, opts...)
 }
 
 // classParams returns BucketClass parameters for tenant tn plus extra.
@@ -269,10 +274,11 @@ func mustBucket(t *testing.T, d *driver.Driver, tn tenant, tag string, extra map
 	t.Helper()
 	name := bucketName(tag)
 	params := classParams(tn, extra)
+	// Registered first: a create that fails half-way may leave the bucket.
+	t.Cleanup(func() { purgeBucket(t, tn.Root, name) })
 	if err := createBucket(ctxT(t), d, name, params); err != nil {
 		t.Fatalf("create bucket %s: %v", name, err)
 	}
-	t.Cleanup(func() { purgeBucket(t, tn.Root, name) })
 	return name, params
 }
 

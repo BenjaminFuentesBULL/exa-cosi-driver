@@ -2,6 +2,7 @@ package driver
 
 import (
 	"context"
+	"slices"
 	"strings"
 
 	"google.golang.org/grpc/codes"
@@ -9,6 +10,7 @@ import (
 	cosi "sigs.k8s.io/container-object-storage-interface/proto"
 
 	"github.com/DDNStorage/exa-cosi-driver/internal/config"
+	"github.com/DDNStorage/exa-cosi-driver/internal/policy"
 	"github.com/DDNStorage/exa-cosi-driver/internal/s3ds/mgmt"
 	"github.com/DDNStorage/exa-cosi-driver/internal/s3ds/s3api"
 )
@@ -49,7 +51,11 @@ func (d *Driver) createBucket(ctx context.Context, bc *config.BucketClass, name 
 	if err != nil {
 		return err
 	}
-	defer d.lockBucket(&bc.Connection, name)()
+	ctx, unlock, err := d.lockBucket(ctx, &bc.Connection, name)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
 	root, err := be.rootUser(ctx)
 	if err != nil {
@@ -76,6 +82,12 @@ func (d *Driver) createBucket(ctx context.Context, bc *config.BucketClass, name 
 	}
 	if bc.Versioning {
 		if err := be.s3.EnableVersioning(ctx, name); err != nil {
+			if s3api.HasCode(err, "InvalidArgument") {
+				// Observed on S3DS 6.x: "This bucket is associated with a FS
+				// directory and can not be enabled for versioning".
+				return invalidArgument("bucket %q: S3DS refused to enable versioning (%v): buckets mapped onto an EXAScaler directory "+
+					"(the root user's user_bucket_path, or bucketDirectory) cannot be versioned; remove %q from the BucketClass", name, err, config.KeyVersioning)
+			}
 			return err
 		}
 	}
@@ -123,7 +135,11 @@ func (d *Driver) deleteBucket(ctx context.Context, conn *config.Connection, name
 	if err != nil {
 		return false, err
 	}
-	defer d.lockBucket(conn, name)()
+	ctx, unlock, err := d.lockBucket(ctx, conn, name)
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
 
 	if err := be.s3.HeadBucket(ctx, name); err != nil {
 		if s3api.IsNoSuchBucket(err) {
@@ -138,6 +154,9 @@ func (d *Driver) deleteBucket(ctx context.Context, conn *config.Connection, name
 	if !empty {
 		return false, failedPrecondition("bucket %q is not empty: S3DS only deletes empty buckets and this driver never purges data; "+
 			"empty the bucket, or set the Bucket's deletionPolicy to Retain", name)
+	}
+	if err := refuseWhileGranted(ctx, be, name); err != nil {
+		return false, err
 	}
 
 	// DeleteBucket does not list the bucket policy among the settings it
@@ -160,4 +179,50 @@ func (d *Driver) deleteBucket(ctx context.Context, conn *config.Connection, name
 		return false, err
 	}
 	return false, nil
+}
+
+// refuseWhileGranted fails while the bucket policy still grants access to a
+// sub-user that exists: deleting the bucket first would leave its keys valid
+// and, once the COSI Bucket object is gone too, hard to revoke. The sidecar
+// retries until the BucketAccesses are deleted. Statements naming users that
+// no longer exist do not block (they go with the bucket).
+func refuseWhileGranted(ctx context.Context, be *backend, bucket string) error {
+	raw, err := be.s3.GetPolicy(ctx, bucket)
+	if err != nil {
+		if s3api.IsNoSuchBucket(err) {
+			return nil
+		}
+		return err
+	}
+	doc, err := policy.Parse(raw)
+	if err != nil {
+		return failedPrecondition("bucket %q: existing policy is not valid JSON: %v", bucket, err)
+	}
+	managed := doc.Managed()
+	if len(managed) == 0 {
+		return nil
+	}
+	keys, err := be.mgmt.List(ctx)
+	if err != nil {
+		return err
+	}
+	byUUID := make(map[string]string, len(keys))
+	for _, k := range keys {
+		byUUID[k.UUID] = k.AccessKey
+	}
+	var live []string
+	for _, st := range managed {
+		for _, uuid := range st.Principals {
+			if ak, ok := byUUID[uuid]; ok {
+				live = append(live, ak)
+			}
+		}
+	}
+	if len(live) == 0 {
+		return nil
+	}
+	slices.Sort(live)
+	live = slices.Compact(live)
+	return failedPrecondition("bucket %q still grants access to %d sub-user(s) created by this driver (%s): "+
+		"delete its BucketAccesses first, so their keys are revoked before the bucket goes", bucket, len(live), strings.Join(live, ", "))
 }

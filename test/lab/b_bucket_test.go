@@ -18,6 +18,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/DDNStorage/exa-cosi-driver/internal/config"
 )
@@ -105,7 +106,16 @@ func TestB04_VersionedDelete(t *testing.T) {
 	realOnly(t, "object versions")
 	ctx := ctxT(t)
 	d := newDriver()
-	name, params := mustBucket(t, d, env.A, "b04", map[string]string{config.KeyVersioning: "Enabled"})
+	name := bucketName("b04")
+	params := classParams(env.A, map[string]string{config.KeyVersioning: "Enabled"})
+	t.Cleanup(func() { purgeBucket(t, env.A.Root, name) })
+	if err := createBucket(ctx, d, name, params); err != nil {
+		if status.Code(err) == codes.InvalidArgument && strings.Contains(err.Error(), "versioning") {
+			finding(t, "S3DS cannot enable versioning on this tenant's buckets (mapped onto an EXAScaler directory): a BucketClass with versioning: Enabled fails with InvalidArgument. Versioning is unavailable when the root user has a user_bucket_path or the class sets bucketDirectory")
+			t.Skip("versioning unavailable on this S3DS configuration")
+		}
+		t.Fatalf("create versioned bucket: %v", err)
+	}
 	v, err := s3c(env.A.Root).GetBucketVersioning(ctx, &s3.GetBucketVersioningInput{Bucket: aws.String(name)})
 	if err != nil || v.Status != types.BucketVersioningStatusEnabled {
 		t.Fatalf("versioning not enabled: %v %v", v, err)

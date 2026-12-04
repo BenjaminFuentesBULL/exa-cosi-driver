@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -26,6 +27,7 @@ type fakeKube struct {
 	mu      sync.Mutex
 	secrets map[string]map[string][]byte
 	buckets map[string]map[string]string // bucketID -> parameters
+	classes []map[string]string          // BucketClass parameters
 }
 
 func (k *fakeKube) Secret(_ context.Context, ns, name string) (map[string][]byte, error) {
@@ -51,6 +53,21 @@ func (k *fakeKube) BucketParameters(_ context.Context, driverName, bucketID stri
 	return p, nil
 }
 
+func (k *fakeKube) ClassParameters(_ context.Context, driverName string) ([]map[string]string, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if driverName != Name {
+		return nil, fmt.Errorf("unexpected driver %s", driverName)
+	}
+	return slices.Clone(k.classes), nil
+}
+
+func (k *fakeKube) dropBucket(id string) {
+	k.mu.Lock()
+	delete(k.buckets, id)
+	k.mu.Unlock()
+}
+
 type env struct {
 	t      *testing.T
 	s3ds   *fake.Server
@@ -71,7 +88,7 @@ func newEnv(t *testing.T) *env {
 		},
 		buckets: map[string]map[string]string{},
 	}
-	return &env{
+	e := &env{
 		t:      t,
 		s3ds:   srv,
 		root:   root,
@@ -85,6 +102,8 @@ func newEnv(t *testing.T) *env {
 			"rootUserSecretNamespace": "s3ds",
 		},
 	}
+	k.classes = []map[string]string{e.params}
+	return e
 }
 
 func (e *env) bucketParams(extra map[string]string) map[string]string {
@@ -459,21 +478,95 @@ func TestRevokeRefusesUsersNotCreatedByDriver(t *testing.T) {
 	}
 }
 
-func TestRevokeAfterBucketDeleted(t *testing.T) {
+// D08: keys must not outlive their bucket.
+func TestDeleteBucketRefusedWhileGranted(t *testing.T) {
 	e := newEnv(t)
 	e.createBucket("bucket-1", nil)
 	resp, err := e.grant("bucket-1", "ba-1", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	wantCode(t, e.deleteBucket("bucket-1", nil), codes.FailedPrecondition)
+
+	// A statement whose sub-user no longer exists does not block deletion.
+	putPolicy(t, e, "bucket-1", `{"Version":"2008-10-17","Statement":[{"Sid":"cosiGONE","Effect":"Allow","Principal":{"DDN":["no-such-uuid"]},"Action":["s3:GetObject"],"Resource":"bucket-1"}]}`)
 	if err := e.deleteBucket("bucket-1", nil); err != nil {
-		t.Fatal(err)
+		t.Fatalf("delete with only a stale statement: %v", err)
 	}
+	// The sub-user still exists (its statement was overwritten above); revoke
+	// still finds it through the Bucket object.
 	if err := e.revoke("bucket-1", resp.AccountId); err != nil {
 		t.Fatalf("revoke after bucket deletion: %v", err)
 	}
 	if _, ok := e.s3ds.User(resp.AccountId); ok {
 		t.Fatalf("sub-user still exists")
+	}
+}
+
+func TestRevokeWithoutBucketObject(t *testing.T) {
+	for _, bucketGone := range []bool{false, true} {
+		t.Run(fmt.Sprintf("bucketGone=%t", bucketGone), func(t *testing.T) {
+			e := newEnv(t)
+			e.createBucket("bucket-1", nil)
+			resp, err := e.grant("bucket-1", "ba-1", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			e.kube.dropBucket("bucket-1")
+			if bucketGone {
+				e.s3ds.RemoveBucket("bucket-1")
+			}
+			if err := e.revoke("bucket-1", resp.AccountId); err != nil {
+				t.Fatalf("revoke without the COSI Bucket object: %v", err)
+			}
+			if _, ok := e.s3ds.User(resp.AccountId); ok {
+				t.Fatalf("orphan sub-user %s still exists", resp.AccountId)
+			}
+			if !bucketGone && len(e.policyStatements("bucket-1")) != 0 {
+				t.Fatalf("statement left in the bucket policy")
+			}
+			// Retry (sidecar) and unknown key: nothing to do, no error.
+			if err := e.revoke("bucket-1", resp.AccountId); err != nil {
+				t.Fatalf("revoke retry: %v", err)
+			}
+		})
+	}
+}
+
+func TestRevokeWithoutBucketObjectRefusesForeignUsers(t *testing.T) {
+	e := newEnv(t)
+	e.createBucket("bucket-1", nil)
+	manual := e.s3ds.AddSubUser(e.root, "backup-job")
+	e.kube.dropBucket("bucket-1")
+	wantCode(t, e.revoke("bucket-1", manual.AccessKey), codes.FailedPrecondition)
+	if _, ok := e.s3ds.User(manual.AccessKey); !ok {
+		t.Fatalf("manual sub-user was deleted")
+	}
+}
+
+func TestRevokeWithoutBucketObjectUnreachableClass(t *testing.T) {
+	e := newEnv(t)
+	e.createBucket("bucket-1", nil)
+	resp, err := e.grant("bucket-1", "ba-1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.kube.dropBucket("bucket-1")
+	e.kube.classes = append([]map[string]string{e.bucketParams(map[string]string{"rootUserSecretName": "missing"})}, e.kube.classes...)
+	if err := e.revoke("bucket-1", resp.AccountId); err != nil {
+		t.Fatalf("a broken class must not hide the class owning the sub-user: %v", err)
+	}
+	e.kube.classes = e.kube.classes[:1] // only the broken class left
+	resp2, err := e.grant("bucket-1", "ba-2", nil)
+	if err == nil {
+		t.Fatalf("grant without Bucket object must fail, got %v", resp2)
+	}
+	other := e.s3ds.AddSubUser(e.root, "cosi-ba-x")
+	if err := e.revoke("bucket-1", other.AccessKey); err == nil {
+		t.Fatalf("an unsearchable class must make revoke retry, not report success")
+	}
+	if _, ok := e.s3ds.User(other.AccessKey); !ok {
+		t.Fatalf("sub-user deleted")
 	}
 }
 
@@ -498,7 +591,19 @@ func TestDeleteBucket(t *testing.T) {
 	}
 
 	e.createBucket("bucket-2", quota)
-	if _, err := e.grant("bucket-2", "ba-1", nil); err != nil {
+	g, err := e.grant("bucket-2", "ba-1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = e.deleteBucket("bucket-2", quota)
+	wantCode(t, err, codes.FailedPrecondition)
+	if !strings.Contains(err.Error(), g.AccountId) || !strings.Contains(err.Error(), "BucketAccesses") {
+		t.Fatalf("message must name the remaining access: %v", err)
+	}
+	if _, ok := e.s3ds.Bucket("bucket-2"); !ok {
+		t.Fatalf("bucket deleted while access was still granted")
+	}
+	if err := e.revoke("bucket-2", g.AccountId); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.deleteBucket("bucket-2", quota); err != nil {
@@ -530,4 +635,43 @@ func mustConn(t *testing.T, p map[string]string) *config.Connection {
 		t.Fatal(err)
 	}
 	return c
+}
+
+type failingLocker struct{}
+
+func (failingLocker) Acquire(ctx context.Context, key string) (context.Context, func(), error) {
+	return nil, nil, fmt.Errorf("waiting for lock %s: %w", key, context.DeadlineExceeded)
+}
+
+func TestSharedLockUnavailableChangesNothing(t *testing.T) {
+	e := newEnv(t)
+	e.createBucket("bucket-1", nil)
+	locked := New(e.kube, slog.New(slog.NewTextHandler(io.Discard, nil)), WithSharedLocker(failingLocker{}))
+	_, err := locked.DriverGrantBucketAccess(context.Background(), &cosi.DriverGrantBucketAccessRequest{
+		BucketId: "bucket-1", Name: "ba-1", AuthenticationType: cosi.AuthenticationType_Key,
+	})
+	wantCode(t, err, codes.DeadlineExceeded)
+	if subs := e.s3ds.SubUsers(e.root); len(subs) != 0 {
+		t.Fatalf("sub-user created without the lock: %v", subs)
+	}
+	if len(e.policyStatements("bucket-1")) != 0 {
+		t.Fatalf("policy changed without the lock")
+	}
+	// The in-process lock was released: a driver without the shared lock proceeds.
+	if _, err := e.grant("bucket-1", "ba-1", nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// S3DS refuses versioning on buckets mapped onto an EXAScaler directory.
+func TestCreateBucketVersioningRefused(t *testing.T) {
+	e := newEnv(t)
+	e.s3ds.FailNext("PUT versioning", 400)
+	_, err := e.driver.DriverCreateBucket(context.Background(), &cosi.DriverCreateBucketRequest{
+		Name: "bucket-1", Parameters: e.bucketParams(map[string]string{"versioning": "Enabled"}),
+	})
+	wantCode(t, err, codes.InvalidArgument)
+	if !strings.Contains(err.Error(), "remove \"versioning\"") {
+		t.Fatalf("message must tell how to fix the class: %v", err)
+	}
 }

@@ -124,6 +124,12 @@ k -n $NS delete bucketaccess e2e-ro e2e-rw --timeout=120s
 [[ $(py 'sum(u["user_type"]=="SUB_USER" for u in d["users"])') == 0 ]] || fail "sub-users left after revoke"
 [[ $(py 'd["buckets"][0].get("policy","")') == "" ]] || fail "policy left after last revoke"
 echo "ok: sub-users and policy removed"
+k -n $NS logs deploy/exa-cosi -c exa-cosi-driver | grep -q 'serialized across driver processes' ||
+  fail "driver did not enable the shared Lease lock"
+leases=$(k -n $NS get leases -o name | grep -c exa-cosi-lock- || true)
+[[ $leases == 0 ]] || fail "$leases lock Lease(s) left after grants and revokes"
+k -n $NS logs deploy/exa-cosi -c exa-cosi-driver | grep -qi 'leases.*forbidden' && fail "driver is not allowed to manage its lock Leases"
+echo "ok: shared Lease lock enabled, no lock Lease left"
 
 step "delete claim with a non-empty bucket: must be refused"
 bucket=$(py 'd["buckets"][0]["name"]')

@@ -29,6 +29,7 @@ import (
 
 	"github.com/DDNStorage/exa-cosi-driver/internal/driver"
 	"github.com/DDNStorage/exa-cosi-driver/internal/kube"
+	"github.com/DDNStorage/exa-cosi-driver/internal/lease"
 )
 
 // version is set at build time with -ldflags "-X main.version=...".
@@ -40,6 +41,7 @@ func main() {
 		logLevel   = flag.String("log-level", envOr("LOG_LEVEL", "info"), "log level: debug, info, warn, error")
 		kubeconfig = flag.String("kubeconfig", os.Getenv("KUBECONFIG"), "path to a kubeconfig; in-cluster config when empty")
 		rpcTimeout = flag.Duration("rpc-timeout", 2*time.Minute, "maximum duration of one COSI call")
+		lockNS     = flag.String("lock-namespace", os.Getenv("POD_NAMESPACE"), "namespace of the Leases that serialize bucket changes across driver processes (empty: in-process lock only)")
 		showVer    = flag.Bool("version", false, "print the version and exit")
 	)
 	flag.Parse()
@@ -49,13 +51,13 @@ func main() {
 	}
 
 	log := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: parseLevel(*logLevel)}))
-	if err := run(log, *endpoint, *kubeconfig, *rpcTimeout); err != nil {
+	if err := run(log, *endpoint, *kubeconfig, *lockNS, *rpcTimeout); err != nil {
 		log.Error("driver stopped", "error", err)
 		os.Exit(1)
 	}
 }
 
-func run(log *slog.Logger, endpoint, kubeconfig string, rpcTimeout time.Duration) error {
+func run(log *slog.Logger, endpoint, kubeconfig, lockNS string, rpcTimeout time.Duration) error {
 	sock, ok := strings.CutPrefix(endpoint, "unix://")
 	if !ok || sock == "" {
 		return fmt.Errorf("unsupported endpoint %q: expected unix:///path", endpoint)
@@ -92,7 +94,19 @@ func run(log *slog.Logger, endpoint, kubeconfig string, rpcTimeout time.Duration
 	}
 
 	srv := grpc.NewServer(grpc.UnaryInterceptor(interceptor(log, rpcTimeout)))
-	d := driver.New(kube.New(core, dyn), log)
+	var opts []driver.Option
+	if lockNS != "" {
+		identity := os.Getenv("POD_NAME")
+		if identity == "" {
+			identity, _ = os.Hostname()
+		}
+		locker := lease.New(lease.KubeStore(core.CoordinationV1().Leases(lockNS)), identity, log)
+		opts = append(opts, driver.WithSharedLocker(locker))
+		log.Info("bucket changes are serialized across driver processes", "leaseNamespace", lockNS, "identity", identity)
+	} else {
+		log.Warn("no lock namespace (--lock-namespace or POD_NAMESPACE): bucket changes are only serialized within this process")
+	}
+	d := driver.New(kube.New(core, dyn), log, opts...)
 	cosi.RegisterIdentityServer(srv, d)
 	cosi.RegisterProvisionerServer(srv, d)
 

@@ -191,30 +191,51 @@ func TestD07_RecoverPartialRevoke(t *testing.T) {
 	})
 }
 
-// D08: what happens to keys when the bucket goes before its accesses.
-func TestD08_RevokeAfterBucketGone(t *testing.T) {
-	check(t, "D08", "Revoke", "Keys do not outlive their bucket when the bucket is deleted before the accesses")
+// D08: keys never outlive their bucket.
+func TestD08_KeysDoNotOutliveBucket(t *testing.T) {
+	check(t, "D08", "Revoke", "Keys do not outlive their bucket: delete waits for revokes; revoke works without the COSI Bucket object")
 	ctx := ctxT(t)
 	d := newDriver()
-	name, params := mustBucket(t, d, env.A, "d08", nil)
-	a, err := grant(ctx, d, name, accountName(), config.AccessReadWrite)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { dropSubUser(env.A.Root, a.AK) })
 
-	mustOK(t, "delete the (empty) bucket while access is granted", deleteBucket(ctx, d, name, params))
-	stub.dropBucket(name) // the COSI Bucket object is gone too
-	err = revoke(ctx, d, name, a.AK)
-	u, still := subUsers(t, env.A.Root)[a.AK]
-	switch {
-	case err == nil && !still:
-		note(t, "revoke succeeded without the Bucket object and removed the sub-user")
-	case still && u.Enabled:
-		finding(t, "after the bucket and its COSI Bucket object are deleted, revoke fails (%s) and sub-user %s stays enabled with valid keys: an orphan credential. The driver needs the Bucket object to find the root user; consider storing the connection in the account id or the BucketAccess, or cleaning sub-users on bucket delete", errCode(err), a.AK)
-	default:
-		note(t, "revoke result %s, sub-user present=%t enabled=%t", errCode(err), still, u.Enabled)
-	}
+	t.Run("delete refused while access is granted", func(t *testing.T) {
+		name, params := mustBucket(t, d, env.A, "d08a", nil)
+		a := mustGrant(t, d, env.A, name, config.AccessReadWrite)
+		wantCode(t, "delete an empty bucket that still has an access", deleteBucket(ctx, d, name, params), codes.FailedPrecondition)
+		if !bucketExists(ctx, env.A.Root, name) {
+			t.Fatalf("bucket deleted while access %s was still granted", a.AK)
+		}
+		mustOK(t, "revoke", revoke(ctx, d, name, a.AK))
+		mustOK(t, "delete after revoke", deleteBucket(ctx, d, name, params))
+	})
+
+	t.Run("revoke without the COSI Bucket object", func(t *testing.T) {
+		name, _ := mustBucket(t, d, env.A, "d08b", nil)
+		a := mustGrant(t, d, env.A, name, config.AccessReadWrite)
+		stub.dropBucket(name) // finalizer removed by hand, object gone
+		mustOK(t, "revoke without the Bucket object", revoke(ctx, d, name, a.AK))
+		if _, ok := subUsers(t, env.A.Root)[a.AK]; ok {
+			t.Errorf("SECURITY: sub-user %s still exists: orphan credential", a.AK)
+		}
+		if slices.Contains(statementSids(t, env.A.Root, name), policy.SidFor(a.AK)) {
+			t.Errorf("statement left in the bucket policy")
+		}
+		eventuallyDenied(t, "the revoked key", func() error { return head(ctx, a.creds, name) })
+	})
+
+	t.Run("bucket deleted out of band", func(t *testing.T) {
+		name, _ := mustBucket(t, d, env.A, "d08c", nil)
+		a := mustGrant(t, d, env.A, name, config.AccessReadWrite)
+		cli := s3c(env.A.Root)
+		_, _ = cli.DeleteBucketPolicy(ctx, &s3.DeleteBucketPolicyInput{Bucket: aws.String(name)})
+		if _, err := cli.DeleteBucket(ctx, &s3.DeleteBucketInput{Bucket: aws.String(name)}); err != nil {
+			t.Fatalf("delete bucket as the root user: %v", err)
+		}
+		stub.dropBucket(name)
+		mustOK(t, "revoke after the bucket and its Bucket object are gone", revoke(ctx, d, name, a.AK))
+		if u, ok := subUsers(t, env.A.Root)[a.AK]; ok {
+			t.Errorf("SECURITY: sub-user %s still exists (enabled=%t): orphan credential", a.AK, u.Enabled)
+		}
+	})
 }
 
 // D09: grant on a bucket that does not exist creates nothing.
