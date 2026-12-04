@@ -1,4 +1,5 @@
 IMAGE   ?= quay.io/ddn/exascaler-cosi-driver
+PLATFORMS ?= linux/amd64,linux/arm64
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 CHART   := deploy/helm/exa-cosi
 BIN     := bin/exa-cosi-driver
@@ -60,8 +61,11 @@ lab-selftest:
 image:
 	docker build --build-arg VERSION=$(VERSION) -t $(IMAGE):$(VERSION) .
 
-push: image
-	docker push $(IMAGE):$(VERSION)
+# Multi-arch index (Go cross-compiles, no emulation). Needs a buildx builder
+# that can push several platforms: docker buildx create --use
+push:
+	docker buildx build --platform $(PLATFORMS) --build-arg VERSION=$(VERSION) \
+		-t $(IMAGE):$(VERSION) --push .
 
 helm-lint:
 	helm lint $(CHART)
