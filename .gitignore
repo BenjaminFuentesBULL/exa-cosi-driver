@@ -3,3 +3,6 @@ docs
 bin/
 coverage.out
 test/e2e/driver/chart.yaml
+test/lab/lab.env
+test/lab/lab-report*.md
+test/lab/driver.log

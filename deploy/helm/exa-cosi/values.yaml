@@ -65,6 +65,25 @@ securityContext:
   capabilities:
     drop: ["ALL"]
 
+# Tenant guard for BucketClaims (ValidatingAdmissionPolicy, Kubernetes 1.30+).
+# BucketClasses are cluster-scoped and COSI v0.2.2 binds a claim to any Bucket
+# named in spec.existingBucketName: without this guard, a namespace allowed to
+# create BucketClaims can use another tenant's class or take over its bucket.
+# Convention: a namespace labelled <tenantLabel>=<tenant> may only use
+# BucketClasses named "<tenant>-...". Exempt users and groups (platform
+# operators) are not checked.
+admissionPolicy:
+  enabled: true
+  tenantLabel: exa.cosi.ddn.com/tenant
+  # Refuse BucketClaims in namespaces without the tenant label.
+  requireTenantLabel: true
+  exemptUsers: []
+  exemptGroups: ["system:masters"]
+  # ["Deny"], or ["Warn", "Audit"] to observe before enforcing.
+  validationActions: ["Deny"]
+  # Limit the guard to some namespaces (empty: all namespaces).
+  namespaceSelector: {}
+
 podAnnotations: {}
 podLabels: {}
 priorityClassName: ""

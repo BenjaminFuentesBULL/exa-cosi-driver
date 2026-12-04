@@ -4,3 +4,8 @@ image:
 logLevel: debug
 sidecar:
   verbosity: 4
+# Tenant guard limited to the e2e namespace: the cluster may be shared.
+admissionPolicy:
+  namespaceSelector:
+    matchLabels:
+      kubernetes.io/metadata.name: exa-cosi-e2e

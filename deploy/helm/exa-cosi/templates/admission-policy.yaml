@@ -1,0 +1,72 @@
+{{- with .Values.admissionPolicy }}
+{{- if .enabled }}
+{{- $name := printf "%s-bucketclaims" (include "exa-cosi.fullname" $) }}
+# Tenant guard for BucketClaims. COSI BucketClasses are cluster-scoped, and the
+# v0.2.2 controller binds a BucketClaim to whatever existing Bucket its
+# spec.existingBucketName names. Without this policy, any namespace allowed to
+# create BucketClaims can use another tenant's BucketClass, or take over
+# another tenant's bucket and then obtain keys for it through a BucketAccess.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "exa-cosi.labels" $ | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["objectstorage.k8s.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["bucketclaims"]
+  {{- if or .exemptUsers .exemptGroups }}
+  matchConditions:
+    - name: not-exempt
+      expression: >-
+        !(request.userInfo.username in {{ toJson (.exemptUsers | default list) }}) &&
+        !((has(request.userInfo.groups) ? request.userInfo.groups : []).exists(g, g in {{ toJson (.exemptGroups | default list) }}))
+  {{- end }}
+  variables:
+    - name: tenant
+      expression: >-
+        has(namespaceObject.metadata.labels) && {{ toJson .tenantLabel }} in namespaceObject.metadata.labels
+        ? namespaceObject.metadata.labels[{{ toJson .tenantLabel }}] : ""
+  validations:
+    - expression: request.operation != "UPDATE" || object.spec == oldObject.spec
+      message: BucketClaim spec is immutable.
+      reason: Forbidden
+    - expression: >-
+        request.operation == "UPDATE" || !has(object.spec.existingBucketName) || object.spec.existingBucketName == ""
+      message: >-
+        spec.existingBucketName is reserved to platform administrators: it binds any
+        existing Bucket, including one that belongs to another tenant.
+      reason: Forbidden
+    {{- if .requireTenantLabel }}
+    - expression: request.operation == "UPDATE" || variables.tenant != ""
+      message: BucketClaims are only allowed in namespaces labelled {{ .tenantLabel }}.
+      reason: Forbidden
+    {{- end }}
+    - expression: >-
+        request.operation == "UPDATE" || variables.tenant == "" ||
+        (has(object.spec.bucketClassName) && object.spec.bucketClassName.startsWith(variables.tenant + "-"))
+      messageExpression: >-
+        "spec.bucketClassName must start with \"" + variables.tenant + "-\": this namespace belongs to tenant " + variables.tenant + "."
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "exa-cosi.labels" $ | nindent 4 }}
+spec:
+  policyName: {{ $name }}
+  validationActions: {{ toJson .validationActions }}
+  {{- with .namespaceSelector }}
+  matchResources:
+    namespaceSelector:
+      {{- toYaml . | nindent 6 }}
+  {{- end }}
+{{- end }}
+{{- end }}

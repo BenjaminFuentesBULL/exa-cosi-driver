@@ -8,6 +8,7 @@ metadata:
   name: exa-cosi-e2e
   labels:
     app.kubernetes.io/part-of: exa-cosi-e2e
+    exa.cosi.ddn.com/tenant: e2e
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim

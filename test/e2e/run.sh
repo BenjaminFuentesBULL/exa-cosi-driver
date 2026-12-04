@@ -80,6 +80,33 @@ k -n $NS wait bucketaccess/e2e-rw bucketaccess/e2e-ro --for=jsonpath='{.status.a
 [[ $(py 'd["buckets"][0]["quota"]["block_hard"]') == 10G ]] || fail "quota not applied"
 echo "ok: bucket, 2 sub-users, 2 statements, ownership, quota"
 
+step "tenant guard (admission policy): a tenant stays on its own classes and buckets"
+k apply -f test/e2e/manifests/40-tenant-guard.yaml >/dev/null
+as_tenant="--as=system:serviceaccount:$NS:e2e-tenant"
+bucket=$(k -n $NS get bucketclaim e2e-bucket -o jsonpath='{.status.bucketName}')
+claim() { # name class [existingBucketName]
+  printf 'apiVersion: objectstorage.k8s.io/v1alpha1\nkind: BucketClaim\nmetadata: {name: %s, namespace: %s}\nspec:\n  protocols: ["S3"]\n  bucketClassName: %s\n' "$1" "$NS" "$2"
+  [[ -n ${3:-} ]] && printf '  existingBucketName: %s\n' "$3"
+  return 0
+}
+# guard WANT DESCRIPTION COMMAND...: WANT is allow or deny (denied by the policy).
+guard() {
+  local want=$1 desc=$2 out got; shift 2
+  out=$("$@" 2>&1) && got=allow || got=deny
+  if [[ $got == deny ]] && ! grep -q 'ValidatingAdmissionPolicy' <<<"$out"; then
+    fail "$desc: refused, but not by the admission policy: $out"
+  fi
+  [[ $got == "$want" ]] || fail "$desc: got $got, want $want: $out"
+  echo "ok: $desc ($got)"
+}
+guard allow "own tenant class" bash -c "$(declare -f claim); NS=$NS; claim g1 e2e-other | $KUBECTL create $as_tenant --dry-run=server -f -"
+guard deny "another tenant's class" bash -c "$(declare -f claim); NS=$NS; claim g2 acme-exa | $KUBECTL create $as_tenant --dry-run=server -f -"
+guard deny "take over an existing Bucket (existingBucketName)" bash -c "$(declare -f claim); NS=$NS; claim g3 e2e-exa $bucket | $KUBECTL create $as_tenant --dry-run=server -f -"
+guard deny "change the class of a bound claim" $KUBECTL -n $NS patch bucketclaim e2e-bucket $as_tenant --dry-run=server --type=merge -p '{"spec":{"bucketClassName":"e2e-other"}}'
+if k auth whoami -o jsonpath='{.status.userInfo.groups}' 2>/dev/null | grep -q system:masters; then
+  guard allow "platform administrator bypass (system:masters)" bash -c "$(declare -f claim); NS=$NS; claim g4 e2e-exa $bucket | $KUBECTL create --dry-run=server -f -"
+fi
+
 step "workloads"
 k -n $NS delete job e2e-readwrite e2e-readonly --ignore-not-found --wait=true
 for mode in readwrite readonly; do
@@ -120,6 +147,7 @@ echo "ok: bucket deleted"
 
 step "cleanup"
 k -n $NS delete job e2e-readwrite e2e-readonly --ignore-not-found
+k delete -f test/e2e/manifests/40-tenant-guard.yaml --ignore-not-found >/dev/null
 k delete -f test/e2e/manifests/20-cosi.yaml --ignore-not-found --wait=false >/dev/null
 if $TEARDOWN; then
   kubectl kustomize test/e2e/driver | k delete -f - --ignore-not-found

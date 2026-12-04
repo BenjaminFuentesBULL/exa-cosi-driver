@@ -1,0 +1,32 @@
+# A tenant identity with the right to create BucketClaims in the e2e
+# namespace, used (through impersonation and server-side dry runs) to check
+# that the chart's admission policy confines it to its own tenant.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: e2e-tenant
+  namespace: exa-cosi-e2e
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: e2e-tenant
+  namespace: exa-cosi-e2e
+rules:
+  - apiGroups: ["objectstorage.k8s.io"]
+    resources: ["bucketclaims"]
+    verbs: ["create", "get", "patch", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: e2e-tenant
+  namespace: exa-cosi-e2e
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: e2e-tenant
+subjects:
+  - kind: ServiceAccount
+    name: e2e-tenant
+    namespace: exa-cosi-e2e

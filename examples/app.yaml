@@ -1,12 +1,21 @@
-# A namespace claims a bucket and an access to it.
+# A tenant namespace claims a bucket and an access to it.
 # Apply bucketclass.yaml and bucketaccessclass.yaml first.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: my-app
+  labels:
+    # Set by the platform only: the tenant guard lets this namespace use
+    # "tenant-a-..." BucketClasses and nothing else.
+    exa.cosi.ddn.com/tenant: tenant-a
+---
 apiVersion: objectstorage.k8s.io/v1alpha1
 kind: BucketClaim
 metadata:
   name: my-app-bucket
   namespace: my-app
 spec:
-  bucketClassName: exa-tenant-a
+  bucketClassName: tenant-a-shared
   protocols:
     - S3
 ---

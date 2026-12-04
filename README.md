@@ -23,7 +23,7 @@ A co-development of **DDN** and **Bull**, initiated by Benjamin Fuentes (Bull,
 
 | COSI object | S3DS |
 |---|---|
-| `BucketClass` | One S3DS **root user** (its keys in a Kubernetes Secret), endpoints, bucket defaults |
+| `BucketClass` | One S3DS **root user** (its keys in a Kubernetes Secret, one per platform), endpoints, bucket directory, quota and defaults |
 | `BucketClaim` → `Bucket` | A bucket owned by that root user, named `bucket-<claim uid>` |
 | `BucketAccessClass` | A permission set: `readwrite` or `readonly` |
 | `BucketAccess` | A dedicated **sub-user** of the root user, tagged `cosi-ba-<access uid>`, granted through a statement in the bucket policy |
@@ -48,6 +48,36 @@ administrator keeps control of each root user's `fsuid`, `fspaths` and
   `Retain`. The driver never purges data: a bucket can map onto an EXAScaler
   directory that NFS/SMB users also see.
 
+## Multi-tenancy
+
+| Level | S3DS / EXAScaler | Kubernetes |
+|---|---|---|
+| Platform (a cluster, isolated from the others) | One **root user**, with its own `fsuid` and `fspaths` | One driver release, holding only that root user's keys |
+| Tenant inside a platform | Its buckets, optionally in its own `bucketDirectory`, each with its own quota | Namespaces labelled `exa.cosi.ddn.com/tenant=<tenant>`, BucketClasses named `<tenant>-...` |
+| Bucket reserved to one member | A bucket whose policy holds a single sub-user | One BucketClaim and one BucketAccess; the platform decides which workloads mount the credentials Secret |
+
+Isolation between platforms is enforced by S3DS (separate root users) and by
+Lustre (separate `fsuid` and `fspaths`). Isolation between tenants of one
+platform is enforced by the bucket policies the driver writes and by the
+Kubernetes tenant guard below; their files share the platform's `fsuid` on
+Lustre. The root user's keys, held by the driver, can reach all buckets of the
+platform.
+
+**Tenant guard.** BucketClasses are cluster-scoped, and the COSI v0.2.2
+controller binds a BucketClaim to whatever existing Bucket its
+`spec.existingBucketName` names. Without a guard, a namespace allowed to create
+BucketClaims can use another tenant's class, or take over another tenant's
+bucket and obtain keys for it. The chart installs a ValidatingAdmissionPolicy
+(`admissionPolicy` values, Kubernetes 1.30+) that, for non-exempt users:
+
+- refuses BucketClaims in namespaces without the tenant label;
+- only accepts BucketClasses named `<tenant>-...`;
+- refuses `existingBucketName` (reserved to platform administrators);
+- makes the BucketClaim spec immutable.
+
+Only the platform may set the tenant label on namespaces, and tenants must not
+be able to read Secrets of other members' buckets.
+
 ## Install
 
 1. Install the COSI CRDs and controller:
@@ -59,12 +89,15 @@ administrator keeps control of each root user's `fsuid`, `fspaths` and
    ```sh
    helm install exa-cosi deploy/helm/exa-cosi --namespace exa-cosi --create-namespace
    ```
-3. For each tenant, have the S3DS administrator create a root user, then store its keys:
+3. Have the S3DS administrator create the platform's root user, then store its keys:
    ```sh
-   kubectl -n s3ds create secret generic tenant-a-root \
+   kubectl -n s3ds create secret generic platform-root \
      --from-literal=accessKey=AKIA... --from-literal=secretKey=...
    ```
-4. Create the classes and claims: see [examples/](examples/).
+4. Create the classes and claims: see [examples/](examples/). Label tenant
+   namespaces `exa.cosi.ddn.com/tenant=<tenant>` and name BucketClasses
+   `<tenant>-...` (see [Multi-tenancy](#multi-tenancy)), or exempt the platform's
+   service accounts with `admissionPolicy.exemptUsers`.
 
 The provisioner sidecar elects a leader through a Lease in the release namespace, so
 only one driver process serves requests at a time; set `replicas: 2` for a warm standby.
@@ -114,6 +147,7 @@ make build     # bin/exa-cosi-driver
 make image     # container image (VERSION=... to tag)
 make helm-lint
 make e2e       # in-cluster e2e against the fake S3DS (see test/e2e/README.md)
+make lab       # acceptance and security suite against a real S3DS (see test/lab/README.md)
 ```
 
 Layout:
@@ -128,13 +162,14 @@ internal/s3ds/mgmt/    S3DS management REST API client
 internal/s3ds/fake/    in-memory S3DS used by tests
 internal/kube/         Secret and COSI Bucket lookups
 test/e2e/              in-cluster e2e: fake-s3ds server, workload checker, manifests, run.sh
+test/lab/              acceptance and security suite against a real S3DS (build tag "lab")
 deploy/helm/exa-cosi/  Helm chart (driver + objectstorage sidecar)
 examples/              BucketClass, BucketAccessClass, claim, access and pod
 ```
 
 ## Roadmap
 
-- Validation on a real S3DS cluster (see open points below).
+- Validation on a real S3DS cluster with [test/lab](test/lab/README.md) (see open points below).
 - Migration to COSI `v1alpha2` once released upstream.
 
 Open points to confirm on a real S3DS:

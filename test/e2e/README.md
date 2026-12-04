@@ -34,12 +34,18 @@ Steps and checks:
 3. BucketClass with directory and quota, read-write and read-only BucketAccessClasses,
    one BucketClaim, two BucketAccesses: checks 2 sub-users, 2 policy statements,
    ownership controls and quota on the fake.
-4. Workload jobs read `BucketInfo`: read-write puts/lists/gets; read-only lists/gets
+4. Tenant guard (the chart's admission policy, scoped to the e2e namespace,
+   labelled `exa.cosi.ddn.com/tenant=e2e`), as a tenant ServiceAccount with
+   server-side dry runs: its own `e2e-*` class is accepted; another tenant's class,
+   `existingBucketName` pointing at the e2e bucket, and a change of the bound
+   claim's class are refused by the policy; a `system:masters` administrator
+   bypasses it.
+5. Workload jobs read `BucketInfo`: read-write puts/lists/gets; read-only lists/gets
    and gets `AccessDenied` on put.
-5. Revoke both accesses: sub-users and bucket policy removed.
-6. Delete the claim while the bucket holds an object: the driver refuses
+6. Revoke both accesses: sub-users and bucket policy removed.
+7. Delete the claim while the bucket holds an object: the driver refuses
    (`FailedPrecondition`, `FailedDeleteBucket` event) and the bucket stays.
-7. Empty the bucket through the fake: the sidecar retries and the bucket is deleted.
+8. Empty the bucket through the fake: the sidecar retries and the bucket is deleted.
 
 Inspect the fake state at any time:
 
