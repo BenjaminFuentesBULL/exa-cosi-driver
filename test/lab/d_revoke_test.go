@@ -3,8 +3,10 @@
 package lab
 
 import (
+	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -251,5 +253,108 @@ func TestD09_GrantOnMissingBucket(t *testing.T) {
 	wantCode(t, "grant on a missing bucket", err, codes.FailedPrecondition)
 	if after := len(subUsers(t, env.A.Root)); after != before {
 		t.Errorf("sub-user count changed from %d to %d", before, after)
+	}
+}
+
+// D10: a statement left by another tool for a since-deleted user does not
+// block the bucket. S3DS refuses a whole policy naming a deleted user; the
+// driver drops that principal and goes on.
+func TestD10_StalePrincipalDoesNotBlock(t *testing.T) {
+	check(t, "D10", "Revoke", "A policy statement naming a deleted user does not block later grants and revokes")
+	ctx := ctxT(t)
+	d := newDriver()
+	name, _ := mustBucket(t, d, env.A, "d10", nil)
+	a := mustGrant(t, d, env.A, name, config.AccessReadWrite)
+	live := rawSubUser(t, env.A.Root, "lab-live-"+randHex(3))
+
+	// addStale appends, as another tool would, a statement for a new sub-user
+	// and one for the live sub-user, then deletes the first sub-user.
+	addStale := func(sid string) string {
+		stale := rawSubUser(t, env.A.Root, "lab-stale-"+randHex(3))
+		doc := withStatements(t, policyOf(t, env.A.Root, name),
+			fmt.Sprintf(`{"Sid":"%s","Effect":"Allow","Principal":{"DDN":["%s"]},"Action":["s3:GetObject"],"Resource":"%s"}`, sid, stale.UUID, name),
+			fmt.Sprintf(`{"Sid":"lab-live","Effect":"Allow","Principal":{"DDN":["%s"]},"Action":["s3:GetObject","s3:ListBucket"],"Resource":"%s"}`, live.UUID, name))
+		putPolicyAs(t, env.A.Root, name, doc)
+		dropSubUser(env.A.Root, stale.AccessKey)
+		if _, ok := subUsers(t, env.A.Root)[stale.AccessKey]; ok {
+			t.Fatalf("could not delete sub-user %s", stale.AccessKey)
+		}
+		return doc
+	}
+
+	doc := addStale("lab-stale-1")
+	// What S3DS does with a policy naming a deleted user.
+	_, err := s3c(env.A.Root).PutBucketPolicy(ctx, &s3.PutBucketPolicyInput{Bucket: aws.String(name), Policy: aws.String(doc)})
+	if err == nil {
+		note(t, "S3DS accepts a policy naming a deleted user: the driver's fallback is not needed on this version")
+	} else {
+		note(t, "S3DS refuses a policy naming a deleted user: %s", errCode(err))
+	}
+
+	// Grant path.
+	b, err := grant(ctx, d, name, accountName(), config.AccessReadOnly)
+	if err != nil {
+		t.Fatalf("grant with a stale principal in the policy: %v", err)
+	}
+	t.Cleanup(func() { dropSubUser(env.A.Root, b.AK) })
+	sids := statementSids(t, env.A.Root, name)
+	if slices.Contains(sids, "lab-stale-1") {
+		t.Errorf("statement of the deleted user kept after grant: %v", sids)
+	}
+	for _, want := range []string{policy.SidFor(a.AK), policy.SidFor(b.AK), "lab-live"} {
+		if !slices.Contains(sids, want) {
+			t.Errorf("statement %s lost after grant: %v", want, sids)
+		}
+	}
+
+	// Revoke path (where a platform got stuck).
+	addStale("lab-stale-2")
+	mustOK(t, "revoke with a stale principal in the policy", revoke(ctx, d, name, a.AK))
+	sids = statementSids(t, env.A.Root, name)
+	if slices.Contains(sids, "lab-stale-2") || slices.Contains(sids, policy.SidFor(a.AK)) {
+		t.Errorf("stale or revoked statement kept after revoke: %v", sids)
+	}
+	if !slices.Contains(sids, policy.SidFor(b.AK)) || !slices.Contains(sids, "lab-live") {
+		t.Errorf("live statements lost after revoke: %v", sids)
+	}
+	if _, ok := subUsers(t, env.A.Root)[a.AK]; ok {
+		t.Errorf("revoked sub-user %s still exists", a.AK)
+	}
+
+	// The statements kept still grant access.
+	mustOK(t, "seed", put(ctx, env.A.Root, name, "k.txt", "kept"))
+	if got, err := get(ctx, creds{live.AccessKey, live.SecretKey}, name, "k.txt"); err != nil || got != "kept" {
+		t.Errorf("the hand-written grant no longer works: %q %v", got, err)
+	}
+	if got, err := get(ctx, b.creds, name, "k.txt"); err != nil || got != "kept" {
+		t.Errorf("the remaining driver grant no longer works: %q %v", got, err)
+	}
+}
+
+// withStatements returns the policy raw with extra statements appended.
+func withStatements(t *testing.T, raw string, extra ...string) string {
+	t.Helper()
+	var stmts []json.RawMessage
+	if raw != "" {
+		var doc struct {
+			Statement []json.RawMessage `json:"Statement"`
+		}
+		if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+			t.Fatalf("policy is not JSON: %v", err)
+		}
+		stmts = doc.Statement
+	}
+	parts := make([]string, 0, len(stmts)+len(extra))
+	for _, s := range stmts {
+		parts = append(parts, string(s))
+	}
+	parts = append(parts, extra...)
+	return fmt.Sprintf(`{"Version":"%s","Statement":[%s]}`, policy.Version, strings.Join(parts, ","))
+}
+
+func putPolicyAs(t *testing.T, owner creds, bucket, doc string) {
+	t.Helper()
+	if _, err := s3c(owner).PutBucketPolicy(ctxT(t), &s3.PutBucketPolicyInput{Bucket: aws.String(bucket), Policy: aws.String(doc)}); err != nil {
+		t.Fatalf("put policy on %s: %v", bucket, err)
 	}
 }

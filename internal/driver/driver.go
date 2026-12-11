@@ -89,6 +89,7 @@ type backend struct {
 	accessKey string
 	s3        *s3api.Client
 	mgmt      *mgmt.Client
+	log       *slog.Logger
 }
 
 func (d *Driver) connect(ctx context.Context, conn *config.Connection) (*backend, error) {
@@ -136,6 +137,7 @@ func (d *Driver) connect(ctx context.Context, conn *config.Connection) (*backend
 			AccessKey: ak, SecretKey: sk, HTTPClient: httpClient,
 		}),
 		mgmt: mgmt.New(conn.MgmtEndpoint, ak, sk, httpClient),
+		log:  d.log,
 	}, nil
 }
 

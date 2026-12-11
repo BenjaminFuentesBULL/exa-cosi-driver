@@ -101,6 +101,7 @@ driver contract.
 | D07 | Revoke | A revoke interrupted half-way completes on retry. |
 | D08 | Revoke | Keys do not outlive their bucket: delete waits until accesses are revoked; revoke works without the COSI Bucket object, also after an out-of-band bucket deletion. |
 | D09 | Revoke | Grant on a missing bucket fails without creating a sub-user. |
+| D10 | Revoke | A policy statement left by another tool for a since-deleted user does not block later grants and revokes; statements of live users are kept and still grant access. |
 | E01 | Tags | The sidecar's tag format `cosi-ba-<uuid>` is accepted and stored verbatim (R4). |
 | E02 | Tags | Duplicate tags under one root user are refused, by S3DS or by the driver (R3). |
 | F01 | Concurrency | Parallel grants then parallel revokes on one bucket keep the policy consistent. |

@@ -151,19 +151,59 @@ func editPolicy(ctx context.Context, be *backend, bucket string, edit func(*poli
 			case <-time.After(time.Duration(attempt) * 200 * time.Millisecond):
 			}
 		}
-		if doc.Empty() {
-			err = be.s3.DeletePolicy(ctx, bucket)
-		} else {
-			var out []byte
-			if out, err = doc.Marshal(); err == nil {
-				err = be.s3.PutPolicy(ctx, bucket, out)
-			}
-		}
-		if err != nil {
+		if err := writePolicy(ctx, be, bucket, doc); err != nil {
 			return err
 		}
 	}
 	return aborted("bucket %q: the policy kept changing under the driver (%d writes overwritten): another writer is editing it", bucket, policyWriteAttempts)
+}
+
+// writePolicy stores doc as the bucket policy, or deletes the policy if doc
+// has no statement left.
+//
+// S3DS refuses a whole policy as soon as one principal names a deleted user.
+// Such a principal can be left by another tool that edits the policy (the
+// driver removes its own statements before deleting a sub-user), and would
+// then block every grant and revoke on the bucket. On that refusal,
+// writePolicy drops the principals that are not users of the root user, in any
+// statement, and writes once more. Principals of other root users cannot be
+// checked with the root user's keys: they are dropped too, but only once S3DS
+// has refused the policy, which means at least one principal is invalid.
+func writePolicy(ctx context.Context, be *backend, bucket string, doc *policy.Document) error {
+	err := putOrDeletePolicy(ctx, be, bucket, doc)
+	if !s3api.IsInvalidPrincipal(err) {
+		return err
+	}
+	keys, lerr := be.mgmt.List(ctx)
+	if lerr != nil {
+		return err
+	}
+	known := make(map[string]bool, len(keys))
+	for _, k := range keys {
+		if k.UUID != "" {
+			known[k.UUID] = true
+		}
+	}
+	dropped, perr := doc.PruneUnknownPrincipals(func(uuid string) bool { return known[uuid] })
+	if perr != nil || len(dropped) == 0 {
+		return err
+	}
+	for _, p := range dropped {
+		be.log.Warn("dropped bucket-policy principal that names no existing user",
+			"bucket", bucket, "sid", p.Sid, "principal", p.Principal)
+	}
+	return putOrDeletePolicy(ctx, be, bucket, doc)
+}
+
+func putOrDeletePolicy(ctx context.Context, be *backend, bucket string, doc *policy.Document) error {
+	if doc.Empty() {
+		return be.s3.DeletePolicy(ctx, bucket)
+	}
+	out, err := doc.Marshal()
+	if err != nil {
+		return err
+	}
+	return be.s3.PutPolicy(ctx, bucket, out)
 }
 
 // ensureSubUser returns the enabled sub-user tagged tag, creating it if

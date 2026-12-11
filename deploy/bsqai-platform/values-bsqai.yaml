@@ -1,0 +1,55 @@
+# Valeurs Helm du driver COSI DDN (exa.cosi.ddn.com) pour une plateforme
+# BullSequana AI. À utiliser avec le chart chart/exa-cosi-0.1.0-rc.4.tgz :
+#
+#   helm install exa-cosi chart/exa-cosi-0.1.0-rc.4.tgz \
+#     -n exa-cosi --create-namespace -f values-bsqai.yaml
+#
+# Prérequis déjà présents sur la plateforme : CRDs et controller COSI v0.2.2
+# (namespace container-object-storage-system).
+
+replicas: 1
+
+image:
+  # L'image n'est pas encore publiée sur quay.io : la construire et la pousser
+  # dans un registry joignable par le cluster (voir README.md, étape 1).
+  repository: <REGISTRY>/exascaler-cosi-driver
+  tag: v0.1.0-rc.4
+  pullPolicy: IfNotPresent
+
+# Si le registry demande une authentification :
+# imagePullSecrets:
+#   - name: <pull-secret>
+imagePullSecrets: []
+
+# debug pendant la validation, info ensuite.
+logLevel: debug
+
+sidecar:
+  image:
+    # Doit correspondre au controller COSI installé (v0.2.2).
+    # Si la plateforme n'a pas d'accès à registry.k8s.io, pointer vers son miroir.
+    repository: registry.k8s.io/sig-storage/objectstorage-sidecar
+    tag: v0.2.2
+
+# Tenant guard (ValidatingAdmissionPolicy sur les BucketClaims).
+# Sur BSQ AI, un namespace tenant porte le label bsqai.io/tenant-id=<tenant>
+# (ex. tenant-acme -> acme). Ce namespace ne peut alors utiliser que des
+# BucketClasses nommées "<tenant>-..." (ex. acme-shared), et jamais
+# spec.existingBucketName.
+admissionPolicy:
+  enabled: true
+  tenantLabel: bsqai.io/tenant-id
+  requireTenantLabel: true
+  exemptUsers: []
+  exemptGroups: ["system:masters"]
+  # Le guard ne contrôle QUE les namespaces tenant. Les autres namespaces
+  # (composants de la plateforme, tests RustFS hors tenant) ne sont pas touchés.
+  namespaceSelector:
+    matchExpressions:
+      - key: bsqai.io/tenant-id
+        operator: Exists
+  # Attention : le guard ne regarde pas le driver. Pendant que le driver RustFS
+  # cohabite, un BucketClaim RustFS dans un namespace tenant doit lui aussi
+  # viser une classe "<tenant>-...". Pour observer sans bloquer :
+  #   validationActions: ["Warn", "Audit"]
+  validationActions: ["Deny"]

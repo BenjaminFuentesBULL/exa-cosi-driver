@@ -1,0 +1,52 @@
+# Classes COSI du driver DDN pour le tenant "acme" (namespace tenant-acme,
+# label bsqai.io/tenant-id=acme). Pour un autre tenant, dupliquer la
+# BucketClass en la renommant "<tenant>-shared" : le tenant guard l'exige.
+#
+# Remplacer les <...>, puis :  kubectl apply -f 02-classes.yaml
+apiVersion: objectstorage.k8s.io/v1alpha1
+kind: BucketClass
+metadata:
+  name: acme-shared
+driverName: exa.cosi.ddn.com
+# Delete : le bucket S3DS est supprimé avec le claim, mais seulement s'il est
+# vide (le driver ne purge jamais de données). Retain pour toujours le garder.
+deletionPolicy: Delete
+parameters:
+  # Endpoint S3 rendu aux workloads, tel que configuré sur S3DS, sans le port
+  # par défaut (SigV4 signe l'en-tête Host).
+  s3Endpoint: "https://<S3_ENDPOINT>"
+  # API de management S3DS (HTTPS, port 8088).
+  mgmtEndpoint: "https://<S3DS_MGMT_HOST>:8088"
+  # Nom de région S3DS.
+  region: "<REGION>"
+  rootUserSecretName: s3ds-root-user
+  rootUserSecretNamespace: exa-cosi
+  # tlsCASecretName: s3ds-ca
+  # tlsCASecretNamespace: exa-cosi
+  # Optionnel : répertoire EXAScaler des buckets de ce tenant (sous le
+  # répertoire du root user). Sinon le user_bucket_path du root user s'applique.
+  # bucketDirectory: /exa/<plateforme>/acme
+  # Laisser les quotas par bucket vides pour l'instant : la limite par tenant
+  # repose sur le project quota Lustre du répertoire du tenant.
+  # quotaBlockHard: "100G"
+  # quotaInodeHard: "1000000"
+---
+# Les BucketAccessClasses ne sont pas soumises au tenant guard : elles ne
+# choisissent que les droits. La connexion vient toujours de la BucketClass.
+apiVersion: objectstorage.k8s.io/v1alpha1
+kind: BucketAccessClass
+metadata:
+  name: exa-readwrite
+driverName: exa.cosi.ddn.com
+authenticationType: Key
+parameters:
+  accessMode: readwrite
+---
+apiVersion: objectstorage.k8s.io/v1alpha1
+kind: BucketAccessClass
+metadata:
+  name: exa-readonly
+driverName: exa.cosi.ddn.com
+authenticationType: Key
+parameters:
+  accessMode: readonly

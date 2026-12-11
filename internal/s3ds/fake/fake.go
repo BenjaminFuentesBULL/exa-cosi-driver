@@ -165,6 +165,14 @@ func (s *Server) RemoveBucket(name string) {
 	delete(s.buckets, name)
 }
 
+// DeleteUser removes a user, as an administrator or another tool acting
+// outside the driver would. Bucket policies naming it are left as they are.
+func (s *Server) DeleteUser(accessKey string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.users, accessKey)
+}
+
 // User returns a copy of the user with the given accesskey.
 func (s *Server) User(accessKey string) (User, bool) {
 	s.mu.Lock()
@@ -574,7 +582,7 @@ func (s *Server) serveS3(w http.ResponseWriter, r *http.Request) {
 			_, _ = io.WriteString(w, reorderActions(b.Policy))
 		case http.MethodPut:
 			body, _ := io.ReadAll(r.Body)
-			if msg := validatePolicy(name, body); msg != "" {
+			if msg := s.validatePolicy(name, body); msg != "" {
 				s3Error(w, http.StatusBadRequest, "MalformedPolicy", msg)
 				return
 			}
@@ -677,7 +685,9 @@ var policyActions = []string{
 }
 
 // validatePolicy applies the S3DS bucket-policy rules; it returns "" if valid.
-func validatePolicy(bucket string, body []byte) string {
+// Like S3DS, it refuses a policy naming a user that does not exist (a
+// deleted user, for instance): "Invalid principal in policy".
+func (s *Server) validatePolicy(bucket string, body []byte) string {
 	var doc struct {
 		Version   string            `json:"Version"`
 		Statement []json.RawMessage `json:"Statement"`
@@ -710,6 +720,19 @@ func validatePolicy(bucket string, body []byte) string {
 		if json.Unmarshal(st.Principal, &principal) != nil || len(principal.DDN) == 0 {
 			return "Invalid principal in policy"
 		}
+		var uuids []string
+		if json.Unmarshal(principal.DDN, &uuids) != nil {
+			var one string
+			if json.Unmarshal(principal.DDN, &one) != nil {
+				return "Invalid principal in policy"
+			}
+			uuids = []string{one}
+		}
+		for _, id := range uuids {
+			if id != "*" && !s.uuidExists(id) {
+				return "Invalid principal in policy"
+			}
+		}
 		var resource string
 		if json.Unmarshal(st.Resource, &resource) != nil || resource != bucket {
 			return "Policy has invalid resource"
@@ -729,6 +752,15 @@ func validatePolicy(bucket string, body []byte) string {
 		}
 	}
 	return ""
+}
+
+func (s *Server) uuidExists(id string) bool {
+	for _, u := range s.users {
+		if u.UUID == id {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) policyAllows(b *Bucket, u *User, action string) bool {

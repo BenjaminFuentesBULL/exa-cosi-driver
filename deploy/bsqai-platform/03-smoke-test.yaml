@@ -1,0 +1,110 @@
+# Test de bout en bout dans le namespace tenant-acme : un bucket, un accès
+# readwrite, puis un Job qui écrit, liste, relit et supprime un objet avec les
+# clés fournies par COSI.
+#
+# Remplacer <S3DS_CIDR> (et le port si besoin), puis :
+#   kubectl apply -f 03-smoke-test.yaml
+#   kubectl -n tenant-acme logs job/exa-cosi-smoke -f
+# Nettoyage :  kubectl delete -f 03-smoke-test.yaml
+apiVersion: objectstorage.k8s.io/v1alpha1
+kind: BucketClaim
+metadata:
+  name: exa-cosi-smoke
+  namespace: tenant-acme
+spec:
+  bucketClassName: acme-shared
+  protocols:
+    - S3
+---
+apiVersion: objectstorage.k8s.io/v1alpha1
+kind: BucketAccess
+metadata:
+  name: exa-cosi-smoke
+  namespace: tenant-acme
+spec:
+  bucketClaimName: exa-cosi-smoke
+  bucketAccessClassName: exa-readwrite
+  protocol: S3
+  credentialsSecretName: exa-cosi-smoke-creds
+---
+# tenant-acme a une NetworkPolicy tenant-default-deny (egress limité au
+# namespace, même pas le DNS). Cette policy ouvre au seul pod de test le DNS
+# et l'endpoint S3 de S3DS.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: exa-cosi-smoke-egress
+  namespace: tenant-acme
+spec:
+  podSelector:
+    matchLabels:
+      app: exa-cosi-smoke
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: coredns   # BSQ AI ; kube-dns sur d'autres clusters
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    - to:
+        - ipBlock:
+            cidr: <S3DS_CIDR>   # ex. 10.0.0.0/24, adresses des nœuds S3DS
+      ports:
+        - { protocol: TCP, port: 443 }
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: exa-cosi-smoke
+  namespace: tenant-acme
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app: exa-cosi-smoke
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: smoke
+          image: amazon/aws-cli:latest
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              f=/cosi/BucketInfo
+              get() { grep -o "\"$1\":\"[^\"]*\"" "$f" | head -1 | cut -d'"' -f4; }
+              export AWS_ACCESS_KEY_ID=$(get accessKeyID)
+              export AWS_SECRET_ACCESS_KEY=$(get accessSecretKey)
+              export AWS_DEFAULT_REGION=$(get region)
+              ep=$(get endpoint); b=$(get bucketName)
+              echo "endpoint=$ep bucket=$b region=$AWS_DEFAULT_REGION"
+              s3() { aws --endpoint-url "$ep" s3 "$@"; }
+              echo "hello from exa-cosi $(date -u +%FT%TZ)" > /tmp/hello.txt
+              s3 cp /tmp/hello.txt "s3://$b/hello.txt"
+              s3 ls "s3://$b/"
+              s3 cp "s3://$b/hello.txt" -
+              s3 rm "s3://$b/hello.txt"
+              echo "SMOKE TEST OK"
+          env: []
+            # Si le certificat S3DS vient d'une CA privée et qu'elle n'est pas
+            # déjà injectée par la plateforme :
+            # env:
+            #   - name: AWS_CA_BUNDLE
+            #     value: /etc/ssl/certs/ca-bundle.crt
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { memory: 256Mi }
+          volumeMounts:
+            - name: cosi
+              mountPath: /cosi
+              readOnly: true
+      volumes:
+        - name: cosi
+          secret:
+            secretName: exa-cosi-smoke-creds

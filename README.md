@@ -39,7 +39,11 @@ administrator keeps control of each root user's `fsuid`, `fspaths` and
   quota if requested. Retries are idempotent; a bucket owned by another user is
   never adopted.
 - **Grant access**: create (or reuse) the sub-user, then add its statement to the
-  bucket policy. Existing statements not created by the driver are preserved.
+  bucket policy. Existing statements not created by the driver are preserved,
+  with one exception: S3DS refuses a whole policy that names a deleted user,
+  so when it does, the driver drops the principals that are no longer users of
+  the root user (in any statement) and logs each one, instead of failing on
+  every later grant and revoke for that bucket.
 - **Revoke access**: remove the statement first, then disable and delete the
   sub-user. Users not created by the driver are never touched. If the COSI
   `Bucket` object is gone (finalizer removed by hand), the driver finds the root

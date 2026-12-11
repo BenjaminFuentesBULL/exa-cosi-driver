@@ -149,3 +149,49 @@ func TestUpsertIgnoresActionOrder(t *testing.T) {
 		t.Fatalf("a different action set must be a change")
 	}
 }
+
+func TestPruneUnknownPrincipals(t *testing.T) {
+	in := `{"Statement":[
+		{"Sid":"cosiAKIA1","Effect":"Allow","Principal":{"DDN":["live"]},"Action":["s3:GetObject"],"Resource":"b"},
+		{"Sid":"bsqaiAKIA2","Effect":"Allow","Principal":{"DDN":["gone"]},"Action":["s3:GetObject"],"Resource":"b"},
+		{"Sid":"Shared","Effect":"Allow","Principal":{"DDN":["live","gone2"]},"Action":["s3:GetObject"],"Resource":"b","Condition":{"IpAddress":{"aws:SourceIp":"10.0.0.0/8"}}},
+		{"Sid":"Anyone","Effect":"Allow","Principal":{"DDN":"*"},"Action":["s3:GetObject"],"Resource":"b"},
+		{"Sid":"Single","Effect":"Allow","Principal":{"DDN":"gone3"},"Action":["s3:GetObject"],"Resource":"b"}]}`
+	d, err := Parse([]byte(in))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dropped, err := d.PruneUnknownPrincipals(func(u string) bool { return u == "live" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Pruned{{"bsqaiAKIA2", "gone"}, {"Shared", "gone2"}, {"Single", "gone3"}}
+	if len(dropped) != len(want) {
+		t.Fatalf("dropped = %+v, want %+v", dropped, want)
+	}
+	for i := range want {
+		if dropped[i] != want[i] {
+			t.Fatalf("dropped = %+v, want %+v", dropped, want)
+		}
+	}
+	st := statements(t, d)
+	if len(st) != 3 || st[0]["Sid"] != "cosiAKIA1" || st[1]["Sid"] != "Shared" || st[2]["Sid"] != "Anyone" {
+		t.Fatalf("statements = %v", st)
+	}
+	shared := st[1]
+	if p := shared["Principal"].(map[string]any)["DDN"].([]any); len(p) != 1 || p[0] != "live" {
+		t.Fatalf("Shared principals = %v", p)
+	}
+	if shared["Condition"] == nil || shared["Effect"] != "Allow" {
+		t.Fatalf("Shared lost its other fields: %v", shared)
+	}
+}
+
+func TestPruneUnknownPrincipalsNoChange(t *testing.T) {
+	in := `{"Statement":[{"Sid":"cosiAKIA1","Effect":"Allow","Principal":{"DDN":["live"]},"Action":["s3:GetObject"],"Resource":"b"}]}`
+	d, _ := Parse([]byte(in))
+	dropped, err := d.PruneUnknownPrincipals(func(string) bool { return true })
+	if err != nil || len(dropped) != 0 || d.Empty() {
+		t.Fatalf("dropped = %v, err = %v", dropped, err)
+	}
+}

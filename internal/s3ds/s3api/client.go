@@ -183,6 +183,15 @@ func HasCode(err error, codes ...string) bool {
 	return false
 }
 
+// IsInvalidPrincipal reports whether S3DS refused a bucket policy because a
+// principal names no existing user ("MalformedPolicy: Invalid principal in
+// policy"), typically a user deleted after its statement was written.
+func IsInvalidPrincipal(err error) bool {
+	var apiErr smithy.APIError
+	return errors.As(err, &apiErr) && strings.EqualFold(apiErr.ErrorCode(), "MalformedPolicy") &&
+		strings.Contains(strings.ToLower(apiErr.ErrorMessage()), "principal")
+}
+
 // IsNoSuchBucket reports whether err means the bucket does not exist.
 // HeadBucket returns a bare 404 ("NotFound"), other calls "NoSuchBucket".
 func IsNoSuchBucket(err error) bool {

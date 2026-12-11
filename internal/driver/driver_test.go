@@ -489,7 +489,9 @@ func TestDeleteBucketRefusedWhileGranted(t *testing.T) {
 	wantCode(t, e.deleteBucket("bucket-1", nil), codes.FailedPrecondition)
 
 	// A statement whose sub-user no longer exists does not block deletion.
-	putPolicy(t, e, "bucket-1", `{"Version":"2008-10-17","Statement":[{"Sid":"cosiGONE","Effect":"Allow","Principal":{"DDN":["no-such-uuid"]},"Action":["s3:GetObject"],"Resource":"bucket-1"}]}`)
+	gone := e.s3ds.AddSubUser(e.root, "cosi-gone")
+	putPolicy(t, e, "bucket-1", `{"Version":"2008-10-17","Statement":[{"Sid":"cosiGONE","Effect":"Allow","Principal":{"DDN":["`+gone.UUID+`"]},"Action":["s3:GetObject"],"Resource":"bucket-1"}]}`)
+	e.s3ds.DeleteUser(gone.AccessKey)
 	if err := e.deleteBucket("bucket-1", nil); err != nil {
 		t.Fatalf("delete with only a stale statement: %v", err)
 	}
@@ -673,5 +675,105 @@ func TestCreateBucketVersioningRefused(t *testing.T) {
 	wantCode(t, err, codes.InvalidArgument)
 	if !strings.Contains(err.Error(), "remove \"versioning\"") {
 		t.Fatalf("message must tell how to fix the class: %v", err)
+	}
+}
+
+// Another tool granted one of the root user's sub-users on the bucket, then
+// that sub-user was deleted: S3DS now refuses any policy naming it. Grant and
+// revoke drop that dead principal instead of failing forever, and keep every
+// statement whose principals still exist.
+func TestStaleForeignPrincipalDoesNotBlockGrantOrRevoke(t *testing.T) {
+	e := newEnv(t)
+	e.createBucket("bucket-1", nil)
+	resp, err := e.grant("bucket-1", "ba-1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cosiSid := policy.SidFor(resp.AccountId)
+
+	gone := e.s3ds.AddSubUser(e.root, "platform-gone")
+	live := e.s3ds.AddSubUser(e.root, "platform-live")
+	other := e.s3ds.AddRootUser("tenant-b")
+	stmts := e.policyStatements("bucket-1")
+	if len(stmts) != 1 {
+		t.Fatalf("%d statements before the foreign ones, want 1", len(stmts))
+	}
+	cosiStmt, _ := json.Marshal(stmts[0])
+	putPolicy(t, e, "bucket-1", `{"Version":"2008-10-17","Statement":[`+string(cosiStmt)+`,`+
+		`{"Sid":"bsqaiGONE","Effect":"Allow","Principal":{"DDN":["`+gone.UUID+`"]},"Action":["s3:GetObject"],"Resource":"bucket-1"},`+
+		`{"Sid":"bsqaiMIXED","Effect":"Allow","Principal":{"DDN":["`+live.UUID+`","`+gone.UUID+`"]},"Action":["s3:GetObject"],"Resource":"bucket-1"},`+
+		`{"Sid":"bsqaiLIVE","Effect":"Allow","Principal":{"DDN":["`+live.UUID+`"]},"Action":["s3:GetObject"],"Resource":"bucket-1"}]}`)
+	e.s3ds.DeleteUser(gone.AccessKey)
+
+	// A second grant on the bucket goes through.
+	resp2, err := e.grant("bucket-1", "ba-2", nil)
+	if err != nil {
+		t.Fatalf("grant with a stale foreign principal: %v", err)
+	}
+	sids := map[string]bool{}
+	for _, st := range e.policyStatements("bucket-1") {
+		sids[st["Sid"].(string)] = true
+		if st["Sid"] == "bsqaiMIXED" {
+			if p := st["Principal"].(map[string]any)["DDN"].([]any); len(p) != 1 || p[0] != live.UUID {
+				t.Fatalf("bsqaiMIXED principals = %v, want only the live user", p)
+			}
+		}
+	}
+	for _, want := range []string{cosiSid, policy.SidFor(resp2.AccountId), "bsqaiMIXED", "bsqaiLIVE"} {
+		if !sids[want] {
+			t.Fatalf("statement %s missing after grant: %v", want, sids)
+		}
+	}
+	if sids["bsqaiGONE"] {
+		t.Fatalf("statement of the deleted user kept: %v", sids)
+	}
+
+	// Same for revoke, which is where the platform got stuck.
+	gone2 := e.s3ds.AddSubUser(e.root, "platform-gone-2")
+	stmts = e.policyStatements("bucket-1")
+	var parts []string
+	for _, st := range stmts {
+		raw, _ := json.Marshal(st)
+		parts = append(parts, string(raw))
+	}
+	parts = append(parts, `{"Sid":"bsqaiGONE2","Effect":"Allow","Principal":{"DDN":["`+gone2.UUID+`"]},"Action":["s3:GetObject"],"Resource":"bucket-1"}`,
+		`{"Sid":"tenantB","Effect":"Allow","Principal":{"DDN":["`+other.UUID+`"]},"Action":["s3:GetObject"],"Resource":"bucket-1"}`)
+	putPolicy(t, e, "bucket-1", `{"Version":"2008-10-17","Statement":[`+strings.Join(parts, ",")+`]}`)
+	e.s3ds.DeleteUser(gone2.AccessKey)
+
+	if err := e.revoke("bucket-1", resp.AccountId); err != nil {
+		t.Fatalf("revoke with a stale foreign principal: %v", err)
+	}
+	sids = map[string]bool{}
+	for _, st := range e.policyStatements("bucket-1") {
+		sids[st["Sid"].(string)] = true
+	}
+	if sids[cosiSid] || sids["bsqaiGONE2"] {
+		t.Fatalf("revoked or stale statement kept: %v", sids)
+	}
+	if !sids[policy.SidFor(resp2.AccountId)] || !sids["bsqaiLIVE"] {
+		t.Fatalf("live statements lost on revoke: %v", sids)
+	}
+	if _, ok := e.s3ds.User(resp.AccountId); ok {
+		t.Fatalf("revoked sub-user still exists")
+	}
+}
+
+// Statements naming live users, including users of another root user, are
+// never touched while S3DS accepts the policy.
+func TestLiveForeignPrincipalsAreKept(t *testing.T) {
+	e := newEnv(t)
+	e.createBucket("bucket-1", nil)
+	other := e.s3ds.AddRootUser("tenant-b")
+	putPolicy(t, e, "bucket-1", `{"Version":"2008-10-17","Statement":[{"Sid":"tenantB","Effect":"Allow","Principal":{"DDN":["`+other.UUID+`"]},"Action":["s3:GetObject"],"Resource":"bucket-1"}]}`)
+	resp, err := e.grant("bucket-1", "ba-1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.revoke("bucket-1", resp.AccountId); err != nil {
+		t.Fatal(err)
+	}
+	if st := e.policyStatements("bucket-1"); len(st) != 1 || st[0]["Sid"] != "tenantB" {
+		t.Fatalf("statements = %v, want only tenantB", st)
 	}
 }

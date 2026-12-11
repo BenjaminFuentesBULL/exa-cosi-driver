@@ -155,6 +155,75 @@ func (d *Document) Has(accountID string) bool {
 	return false
 }
 
+// Pruned describes a principal dropped by PruneUnknownPrincipals.
+type Pruned struct {
+	Sid       string
+	Principal string
+}
+
+// PruneUnknownPrincipals drops, from every statement whatever its Sid, the DDN
+// principals for which known returns false ("*" is always kept). A statement
+// left without principals is removed; a statement keeping some is rewritten
+// with only those. S3DS refuses a whole policy as soon as one principal names
+// a deleted user, so a statement left behind by another tool for a deleted
+// user would otherwise block every later change to the bucket policy. It
+// returns what was dropped.
+func (d *Document) PruneUnknownPrincipals(known func(uuid string) bool) ([]Pruned, error) {
+	var dropped []Pruned
+	kept := d.statements[:0]
+	for _, st := range d.statements {
+		principals := principalsOf(st)
+		if len(principals) == 0 {
+			kept = append(kept, st)
+			continue
+		}
+		var keep []string
+		for _, p := range principals {
+			if p == "*" || known(p) {
+				keep = append(keep, p)
+			} else {
+				dropped = append(dropped, Pruned{Sid: sidOf(st), Principal: p})
+			}
+		}
+		switch {
+		case len(keep) == len(principals):
+			kept = append(kept, st)
+		case len(keep) == 0:
+			// every principal is gone: drop the statement
+		default:
+			raw, err := withPrincipals(st, keep)
+			if err != nil {
+				return nil, err
+			}
+			kept = append(kept, raw)
+		}
+	}
+	d.statements = kept
+	return dropped, nil
+}
+
+// withPrincipals returns the statement with its DDN principals replaced,
+// every other field preserved.
+func withPrincipals(raw json.RawMessage, principals []string) (json.RawMessage, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil, err
+	}
+	var principal map[string]json.RawMessage
+	if err := json.Unmarshal(fields["Principal"], &principal); err != nil {
+		return nil, err
+	}
+	ddn, err := json.Marshal(principals)
+	if err != nil {
+		return nil, err
+	}
+	principal["DDN"] = ddn
+	if fields["Principal"], err = json.Marshal(principal); err != nil {
+		return nil, err
+	}
+	return json.Marshal(fields)
+}
+
 // Managed is a driver-managed statement found in a document.
 type Managed struct {
 	Sid        string
